@@ -96,6 +96,8 @@ const MAX_STEP_REQUESTS = 100;
 export class FlowRecorder {
   active = false;
   steps: CapturedStep[] = [];
+  /** Highest step seq evicted by the MAX_FLOW_STEPS cap (0 = nothing dropped). */
+  droppedThroughSeq = 0;
   private seq = 0;
   private currentStep?: CapturedStep;
 
@@ -137,7 +139,10 @@ export class FlowRecorder {
   beginStep(argv: string[], url: string): CapturedStep {
     const step: CapturedStep = { seq: ++this.seq, argv: [...argv], url, ok: true, requests: [] };
     this.steps.push(step);
-    if (this.steps.length > MAX_FLOW_STEPS) this.steps.splice(0, this.steps.length - MAX_FLOW_STEPS);
+    if (this.steps.length > MAX_FLOW_STEPS) {
+      this.steps.splice(0, this.steps.length - MAX_FLOW_STEPS);
+      this.droppedThroughSeq = this.steps[0].seq - 1;
+    }
     this.currentStep = step;
     return step;
   }
@@ -148,6 +153,7 @@ export class FlowRecorder {
   }
 
   clear() {
+    this.droppedThroughSeq = 0;
     this.steps = [];
     this.seq = 0;
     this.currentStep = undefined;
@@ -180,6 +186,10 @@ export function saveRecordedFlow(recorder: FlowRecorder, opts: {
   to?: number;
 }): SavedFlow {
   const name = assertFlowName(opts.name);
+  const firstWanted = opts.from ?? 1;
+  if (recorder.droppedThroughSeq && firstWanted <= recorder.droppedThroughSeq) {
+    throw new Error(`steps ${firstWanted}-${recorder.droppedThroughSeq} are no longer recorded (only the last ${MAX_FLOW_STEPS} steps are kept); save from step ${recorder.droppedThroughSeq + 1} or later`);
+  }
   const selected = recorder.steps.filter((s) =>
     (opts.from === undefined || s.seq >= opts.from) && (opts.to === undefined || s.seq <= opts.to),
   );
