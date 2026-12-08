@@ -99,6 +99,7 @@ export class FlowRecorder {
   /** Highest step seq evicted by the MAX_FLOW_STEPS cap (0 = nothing dropped). */
   droppedThroughSeq = 0;
   private seq = 0;
+  private reqSeq = 0;
   private currentStep?: CapturedStep;
 
   start(browser: Browser) {
@@ -108,10 +109,8 @@ export class FlowRecorder {
       if (request.status && request.status >= 400) return;
       const mime = (request.mime ?? "").toLowerCase();
       if (!mime.includes("json") && !mime.includes("graphql")) return;
-      if (this.currentStep.requests.length >= MAX_STEP_REQUESTS) return;
-      const idx = this.currentStep.requests.length + 1;
       const item: CapturedRequest = {
-        id: `s${this.currentStep.seq}r${idx}`,
+        id: `s${this.currentStep.seq}r${++this.reqSeq}`,
         step: this.currentStep.seq,
         method: request.method,
         url: request.url,
@@ -121,6 +120,8 @@ export class FlowRecorder {
         mime: request.mime,
       };
       this.currentStep.requests.push(item);
+      // Keep the newest responses: the default output is the last first-party JSON request.
+      if (this.currentStep.requests.length > MAX_STEP_REQUESTS) this.currentStep.requests.shift();
       // Best-effort grab JSON keys for response shape verification
       void browser.cdp.send<any>("Network.getResponseBody", { requestId: request.id }, sessionId)
         .then(({ body, base64Encoded }) => {
@@ -138,6 +139,7 @@ export class FlowRecorder {
 
   beginStep(argv: string[], url: string): CapturedStep {
     const step: CapturedStep = { seq: ++this.seq, argv: [...argv], url, ok: true, requests: [] };
+    this.reqSeq = 0;
     this.steps.push(step);
     if (this.steps.length > MAX_FLOW_STEPS) {
       this.steps.splice(0, this.steps.length - MAX_FLOW_STEPS);
