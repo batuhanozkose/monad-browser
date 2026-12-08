@@ -89,11 +89,17 @@ function summarizeJsonShape(body: string): { keys?: string[]; isArray?: boolean 
   } catch { return null; }
 }
 
-/** Per-session flow capture buffer attached to a Browser instance. */
+const MAX_FLOW_STEPS = 500;
+const MAX_STEP_REQUESTS = 100;
+
+/** Per-session flow capture buffer attached to a Browser instance; keeps the newest MAX_FLOW_STEPS steps. */
 export class FlowRecorder {
   active = false;
   steps: CapturedStep[] = [];
+  /** Highest step seq evicted by the MAX_FLOW_STEPS cap (0 = nothing dropped). */
+  droppedThroughSeq = 0;
   private seq = 0;
+  private reqSeq = 0;
   private currentStep?: CapturedStep;
 
   start(browser: Browser) {
@@ -103,9 +109,8 @@ export class FlowRecorder {
       if (request.status && request.status >= 400) return;
       const mime = (request.mime ?? "").toLowerCase();
       if (!mime.includes("json") && !mime.includes("graphql")) return;
-      const idx = this.currentStep.requests.length + 1;
       const item: CapturedRequest = {
-        id: `s${this.currentStep.seq}r${idx}`,
+        id: `s${this.currentStep.seq}r${++this.reqSeq}`,
         step: this.currentStep.seq,
         method: request.method,
         url: request.url,
@@ -115,6 +120,8 @@ export class FlowRecorder {
         mime: request.mime,
       };
       this.currentStep.requests.push(item);
+      // Keep the newest responses: the default output is the last first-party JSON request.
+      if (this.currentStep.requests.length > MAX_STEP_REQUESTS) this.currentStep.requests.shift();
       // Best-effort grab JSON keys for response shape verification
       void browser.cdp.send<any>("Network.getResponseBody", { requestId: request.id }, sessionId)
         .then(({ body, base64Encoded }) => {
@@ -132,7 +139,12 @@ export class FlowRecorder {
 
   beginStep(argv: string[], url: string): CapturedStep {
     const step: CapturedStep = { seq: ++this.seq, argv: [...argv], url, ok: true, requests: [] };
+    this.reqSeq = 0;
     this.steps.push(step);
+    if (this.steps.length > MAX_FLOW_STEPS) {
+      this.steps.splice(0, this.steps.length - MAX_FLOW_STEPS);
+      this.droppedThroughSeq = this.steps[0].seq - 1;
+    }
     this.currentStep = step;
     return step;
   }
@@ -143,6 +155,7 @@ export class FlowRecorder {
   }
 
   clear() {
+    this.droppedThroughSeq = 0;
     this.steps = [];
     this.seq = 0;
     this.currentStep = undefined;
@@ -175,6 +188,10 @@ export function saveRecordedFlow(recorder: FlowRecorder, opts: {
   to?: number;
 }): SavedFlow {
   const name = assertFlowName(opts.name);
+  const firstWanted = opts.from ?? 1;
+  if (recorder.droppedThroughSeq && firstWanted <= recorder.droppedThroughSeq) {
+    throw new Error(`steps ${firstWanted}-${recorder.droppedThroughSeq} are no longer recorded (only the last ${MAX_FLOW_STEPS} steps are kept); save from step ${recorder.droppedThroughSeq + 1} or later`);
+  }
   const selected = recorder.steps.filter((s) =>
     (opts.from === undefined || s.seq >= opts.from) && (opts.to === undefined || s.seq <= opts.to),
   );

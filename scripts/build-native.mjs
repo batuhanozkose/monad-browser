@@ -39,7 +39,9 @@ function buildHostC() {
   } else {
     const cc = hasCmd("cc") ? "cc" : hasCmd("clang") ? "clang" : hasCmd("gcc") ? "gcc" : null;
     if (!cc) return false;
-    const r = spawnSync(cc, ["-std=c11", "-O2", "-Wall", "-Wextra", "-o", out, src], { stdio: "inherit" });
+    // Baseline x86-64 so the binary runs on older/virtualized CPUs (#9).
+    const isa = process.platform === "linux" && process.arch === "x64" ? ["-march=x86-64", "-mtune=generic"] : [];
+    const r = spawnSync(cc, ["-std=c11", "-O2", ...isa, "-Wall", "-Wextra", "-o", out, src], { stdio: "inherit" });
     if (r.status !== 0) return false;
     if (process.platform === "darwin" && hasCmd("strip")) {
       spawnSync("strip", ["-x", out], { stdio: "ignore" });
@@ -69,7 +71,7 @@ for (const [goos, goarch] of targets) {
   const r = spawnSync(goBin, ["build", "-trimpath", "-ldflags=-s -w", "-o", out, "."], {
     cwd: join(root, "native"),
     stdio: "inherit",
-    env: { ...process.env, CGO_ENABLED: "0", GOOS: goos, GOARCH: goarch },
+    env: { ...process.env, CGO_ENABLED: "0", GOOS: goos, GOARCH: goarch, GOAMD64: "v1" },
   });
   if (r.error) {
     console.error(`build:native: could not run go (${r.error.message}).`);

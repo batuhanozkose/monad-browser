@@ -2,7 +2,7 @@
 // No Chrome and no network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,7 +10,9 @@ import {
   inferKind, normalizeHttpUrl, normalizeRepo, parseCondition, parseDuration, parseJsonPath,
   publicOutcome, publicWatch, readWatchFile, releasesFeedUrl, shouldFire, splitCommand,
   truncateBytes, watchFile, writeWatchFile, mutateWatchFile,
+  parseIdleMs, claimDueWatches, acquireSchedulerLease, releaseSchedulerLease, MAX_EVENT_SUMMARY_BYTES,
 } from "../dist/watch.js";
+import { parseBrowserIdleMs } from "../dist/watch-cli.js";
 import { extractCss, extractText, parseHtml, querySelectorAll } from "../dist/watch-html.js";
 import { feedValue, parseFeed } from "../dist/watch-feed.js";
 
@@ -279,6 +281,79 @@ test("mutateWatchFile serializes concurrent writers", async () => {
     await Promise.all([add("a"), add("b"), add("c")]);
     assert.deepEqual(readWatchFile().file.watches.map((w) => w.name).sort(), ["a", "b", "c"]);
     assert.equal(readdirSync(dir).filter((f) => f.endsWith(".lock")).length, 0);
+  } finally {
+    if (old === undefined) delete process.env.MONAD_HOME;
+    else process.env.MONAD_HOME = old;
+  }
+});
+
+test("idle timeouts parse durations once (60s is one minute, not 16 hours)", () => {
+  assert.equal(parseIdleMs("60s"), 60_000);
+  assert.equal(parseIdleMs("15s"), 15_000);
+  assert.equal(parseIdleMs("5m"), 300_000);
+  assert.equal(parseIdleMs("500ms"), 500);
+  assert.equal(parseIdleMs("90"), 90);
+  assert.equal(parseIdleMs("90", 1000), 90_000);
+  assert.equal(parseIdleMs("off"), -1);
+  assert.equal(parseIdleMs("0s"), 0);
+  assert.equal(parseIdleMs(undefined), 60_000);
+  assert.equal(parseIdleMs("30d"), 2_147_483_647);
+  assert.equal(parseBrowserIdleMs({ "browser-idle": "60s" }), 60_000);
+  assert.equal(parseBrowserIdleMs({ "browser-idle": "45" }), 45_000);
+  const old = process.env.MONAD_WATCH_BROWSER_IDLE_MS;
+  try {
+    process.env.MONAD_WATCH_BROWSER_IDLE_MS = "2m";
+    assert.equal(parseBrowserIdleMs({}), 120_000);
+    process.env.MONAD_WATCH_BROWSER_IDLE_MS = "1500";
+    assert.equal(parseBrowserIdleMs({}), 1500);
+  } finally {
+    if (old === undefined) delete process.env.MONAD_WATCH_BROWSER_IDLE_MS;
+    else process.env.MONAD_WATCH_BROWSER_IDLE_MS = old;
+  }
+});
+
+test("idle polling does not rewrite watches.json and event summaries stay bounded", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mb-watch-idle-"));
+  const old = process.env.MONAD_HOME;
+  process.env.MONAD_HOME = dir;
+  try {
+    const now = Date.now();
+    const big = "x".repeat(10_000);
+    writeWatchFile({ version: 1, watches: [{
+      name: "later", kind: "page", source: "https://example.com/", extract: { mode: "text" },
+      condition: { op: "changed" }, everySeconds: 300, render: false, notify: false,
+      cwd: dir, enabled: true, createdAt: now, updatedAt: now, nextCheckAt: now + 300_000,
+      lastValue: "up", lastHash: hashValue("up"), consecutiveErrors: 0, totalFires: 0,
+      events: [{ at: now, kind: "fired", summary: big }],
+    }] });
+    const before = statSync(watchFile());
+    assert.deepEqual(await claimDueWatches(now), []);
+    const after = statSync(watchFile());
+    assert.equal(after.ino, before.ino);
+    assert.equal(after.mtimeMs, before.mtimeMs);
+    assert.ok(Buffer.byteLength(readWatchFile().file.watches[0].events[0].summary) <= MAX_EVENT_SUMMARY_BYTES);
+
+    const claimed = await claimDueWatches(now + 301_000);
+    assert.deepEqual(claimed.map((w) => w.name), ["later"]);
+    assert.notEqual(statSync(watchFile()).ino, before.ino);
+  } finally {
+    if (old === undefined) delete process.env.MONAD_HOME;
+    else process.env.MONAD_HOME = old;
+  }
+});
+
+test("a foreground watch run takes the scheduler lease from the daemon", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mb-watch-lease-"));
+  const old = process.env.MONAD_HOME;
+  process.env.MONAD_HOME = dir;
+  try {
+    assert.equal(acquireSchedulerLease("daemon"), true);
+    assert.equal(acquireSchedulerLease("fg-1", 60_000, true), true);
+    assert.equal(acquireSchedulerLease("daemon"), false);
+    assert.equal(acquireSchedulerLease("fg-2", 60_000, true), false);
+    releaseSchedulerLease("fg-1");
+    assert.equal(acquireSchedulerLease("daemon"), true);
+    releaseSchedulerLease("daemon");
   } finally {
     if (old === undefined) delete process.env.MONAD_HOME;
     else process.env.MONAD_HOME = old;

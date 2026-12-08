@@ -38,6 +38,8 @@ commands:
   history <name>         recent extracted value timeline (trend)
   run [--json] [--browser-idle 60s] [--low-memory]
                          foreground loop for CI/systemd; idle Chrome sleeps after 60s (Ctrl-C to stop)
+                         takes the scheduler over from a background daemon; --browser-idle takes
+                         30s/5m/1h, a bare number of seconds, 0 or off
 
 conditions:
   changed | contains "x" | not-contains "x" | matches /re/

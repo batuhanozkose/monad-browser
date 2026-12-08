@@ -9,7 +9,7 @@ import { Browser, type BrowserOptions } from "./browser.js";
 import { dispatch } from "./commands.js";
 import { FlowRecorder } from "./flow.js";
 import type { LiveServerHandle } from "./live.js";
-import { hasEnabledWatches, startWatchScheduler } from "./watch.js";
+import { hasEnabledWatches, parseIdleMs, startWatchScheduler } from "./watch.js";
 import { assertSession, stateDir, socketPath, type Request, type Response } from "./paths.js";
 import { glyphsFor } from "./ui/glyphs.js";
 import type { Ui } from "./ui/color.js";
@@ -151,12 +151,8 @@ export async function runDaemon(session: string, opts: BrowserOptions & { idleMi
       bump();
     };
     const chromeIdleMs = (() => {
-      const raw = process.env.MONAD_WATCH_BROWSER_IDLE_MS;
-      if (raw === undefined || raw === "") return 60_000;
-      const s = raw.trim().toLowerCase();
-      if (s === "off" || s === "never" || s === "-1") return -1;
-      const n = Number(s);
-      return Number.isFinite(n) ? n : 60_000;
+      try { return parseIdleMs(process.env.MONAD_WATCH_BROWSER_IDLE_MS); }
+      catch { return 60_000; }
     })();
     // In watch-only mode, close Chrome after inactivity so resident RAM drops to ~20-65 MB!
     const scheduleChromeSleep = () => {

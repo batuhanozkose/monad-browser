@@ -9,7 +9,7 @@ import { renderWatchAdd, renderWatchError, renderWatchFire, renderWatchList, ren
 import type { NotifyFormat } from "./watch-notify.js";
 import {
   addWatch, checkWatches, editWatch, formatCheckError, formatDuration, formatFire, iso,
-  parseDuration, pauseWatch, publicEvent, publicOutcome, publicWatch, readLogs, readWatchFile, readWatchHistory,
+  parseIdleMs, pauseWatch, publicEvent, publicOutcome, publicWatch, readLogs, readWatchFile, readWatchHistory,
   removeWatch, resumeWatch, runWatchForeground, testWatch, type AuthCheck, type CheckOutcome, type Watch,
 } from "./watch.js";
 
@@ -42,15 +42,10 @@ const WATCH_KNOWN_FLAGS = new Set([
   "notify-format", "json", "limit", "help", "browser-idle", "low-memory",
 ]);
 
-function parseBrowserIdleMs(flags: Record<string, string | boolean>): number {
+// A bare --browser-idle number is seconds; a bare MONAD_WATCH_BROWSER_IDLE_MS number is milliseconds.
+export function parseBrowserIdleMs(flags: Record<string, string | boolean>): number {
   const rawFlag = str(flags, "browser-idle");
-  const raw = rawFlag ?? process.env.MONAD_WATCH_BROWSER_IDLE_MS;
-  if (raw === undefined || raw === "") return 60_000;
-  const s = raw.trim().toLowerCase();
-  if (s === "off" || s === "never" || s === "-1") return -1;
-  if (s === "0" || s === "0s" || s === "0ms") return 0;
-  if (/^\d+$/.test(s)) return rawFlag ? Number(s) * 1000 : Number(s);
-  return parseDuration(s) * 1000;
+  return rawFlag !== undefined ? parseIdleMs(rawFlag, 1000) : parseIdleMs(process.env.MONAD_WATCH_BROWSER_IDLE_MS, 1);
 }
 
 function parseAuthCheck(flags: Record<string, string | boolean>): AuthCheck | undefined {
