@@ -173,13 +173,15 @@ const server = http.createServer((req, res) => {
   res.writeHead(404);
   res.end("not found");
 });
+server.keepAliveTimeout = 60_000;
+server.headersTimeout = 65_000;
 server.listen(0, "127.0.0.1", () => console.log("PORT " + server.address().port));
 `;
 
 const ctrl = async (patch) => {
   const res = await fetch(`${base}/__ctrl`, {
     method: patch ? "POST" : "GET",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", connection: "close" },
     body: patch ? JSON.stringify(patch) : undefined,
   });
   return res.json();
