@@ -1,0 +1,199 @@
+name: Release & Publish
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to release (e.g. v0.3.0; defaults to current ref)"
+        required: false
+        default: ""
+      dry_run:
+        description: "Build, test and pack without publishing to npm or creating a GitHub Release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-native:
+    name: native C11 (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: linux-amd64
+            os: ubuntu-latest
+            artifact: mb-linux-amd64
+          - name: linux-arm64
+            os: ubuntu-latest
+            artifact: mb-linux-arm64
+          - name: darwin-arm64
+            os: macos-latest
+            artifact: mb-darwin-arm64
+          - name: darwin-amd64
+            os: macos-latest
+            artifact: mb-darwin-amd64
+          - name: windows-amd64
+            os: windows-latest
+            artifact: mb-windows-amd64.exe
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: build linux-amd64
+        if: matrix.name == 'linux-amd64'
+        run: |
+          mkdir -p out
+          cc -std=c11 -O2 -Wall -Wextra -o out/mb-linux-amd64 native/mb.c
+          strip out/mb-linux-amd64
+          ls -lh out/mb-linux-amd64
+
+      - name: build linux-arm64 (cross)
+        if: matrix.name == 'linux-arm64'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+          mkdir -p out
+          aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -o out/mb-linux-arm64 native/mb.c
+          aarch64-linux-gnu-strip out/mb-linux-arm64
+          ls -lh out/mb-linux-arm64
+
+      - name: build darwin-arm64
+        if: matrix.name == 'darwin-arm64'
+        run: |
+          mkdir -p out
+          cc -arch arm64 -std=c11 -O2 -Wall -Wextra -o out/mb-darwin-arm64 native/mb.c
+          strip -x out/mb-darwin-arm64
+          file out/mb-darwin-arm64 && ls -lh out/mb-darwin-arm64
+
+      - name: build darwin-amd64
+        if: matrix.name == 'darwin-amd64'
+        run: |
+          mkdir -p out
+          cc -arch x86_64 -std=c11 -O2 -Wall -Wextra -o out/mb-darwin-amd64 native/mb.c
+          strip -x out/mb-darwin-amd64
+          file out/mb-darwin-amd64 && ls -lh out/mb-darwin-amd64
+
+      - name: build windows-amd64
+        if: matrix.name == 'windows-amd64'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          gcc -std=c11 -O2 -Wall -Wextra -o out/mb-windows-amd64.exe native/mb.c
+          strip out/mb-windows-amd64.exe
+          Get-Item out/mb-windows-amd64.exe | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.name }}
+          path: out/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  publish:
+    name: verify, pack & publish
+    needs: build-native
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      MONAD_NO_SANDBOX: "1"
+      MONAD_SKIP_NATIVE_BUILD: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: upgrade npm for OIDC Trusted Publishing
+        run: npm install -g npm@latest && npm --version
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: bin/native
+          merge-multiple: true
+
+      - name: verify native binaries
+        run: |
+          chmod +x bin/native/mb-linux-* bin/native/mb-darwin-*
+          ls -lh bin/native/
+          for f in mb-linux-amd64 mb-linux-arm64 mb-darwin-arm64 mb-darwin-amd64 mb-windows-amd64.exe; do
+            test -s "bin/native/$f"
+          done
+
+      - name: install, typecheck, build & test
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+
+      - name: verify version matches tag
+        id: meta
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version")
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "version=$PKG_VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$PKG_VER" >> "$GITHUB_OUTPUT"
+          if [ "${{ inputs.dry_run }}" != "true" ] && [[ "$TAG" == v* ]]; then
+            if [ "$TAG" != "v$PKG_VER" ]; then
+              echo "::error::Tag $TAG does not match package.json version $PKG_VER"
+              exit 1
+            fi
+          fi
+
+      - name: pack tarball & verify contents
+        run: |
+          npm pack
+          TGZ="monad-browser-${{ steps.meta.outputs.version }}.tgz"
+          test -f "$TGZ"
+          tar -tzf "$TGZ" | grep -E "bin/native/mb-(linux|darwin|windows)"
+          mkdir -p /tmp/mb-smoke
+          npm install --prefix /tmp/mb-smoke "./$TGZ"
+          /tmp/mb-smoke/node_modules/.bin/mb --version | grep -q "monad-browser ${{ steps.meta.outputs.version }}"
+          /tmp/mb-smoke/node_modules/.bin/mb doctor
+          sha256sum "$TGZ" bin/native/* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: publish to npm (Trusted Publishing OIDC or NPM_TOKEN fallback)
+        if: inputs.dry_run != true
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          TGZ="monad-browser-${{ steps.meta.outputs.version }}.tgz"
+          if [ -n "$NPM_TOKEN" ]; then
+            echo "Publishing with NPM_TOKEN secret..."
+            npm publish "./$TGZ" --access public --//registry.npmjs.org/:_authToken="$NPM_TOKEN"
+          else
+            echo "Publishing with npm Trusted Publishing (OIDC)..."
+            npm publish "./$TGZ" --provenance --access public
+          fi
+
+      - name: create or update GitHub Release
+        if: inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          TGZ="monad-browser-${{ steps.meta.outputs.version }}.tgz"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$TGZ" bin/native/* SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" "$TGZ" bin/native/* SHA256SUMS.txt \
+              --title "monad-browser $TAG" \
+              --generate-notes
+          fi

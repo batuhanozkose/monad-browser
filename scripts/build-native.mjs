@@ -13,6 +13,11 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = join(root, "bin", "native");
 mkdirSync(outDir, { recursive: true });
 
+if (process.env.MONAD_SKIP_NATIVE_BUILD === "1") {
+  console.log("build:native: skipped (MONAD_SKIP_NATIVE_BUILD=1; using prebuilt bin/native/)");
+  process.exit(0);
+}
+
 const forceGo = process.argv.includes("--go");
 const hostOnly = process.argv.includes("--host") || process.argv.includes("--c");
 

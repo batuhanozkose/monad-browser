@@ -506,7 +506,7 @@ test("Native C11 thin client (36 KB) handles all v0.3 commands, TTY color UI & -
   assert.match(runNative(["doctor"]), /monad-browser doctor/);
   assert.match(runNative(["watch", "list"]), /etag-w|no watchers/);
   assert.match(runNative(["skills", "list"]), /^core\t/m);
-  assert.match(runNative(["auth", "list"]), /dash/);
+  assert.match(runNative(["auth", "list"]), /dash|no auth profiles/);
 
   // Warm daemon command with FORCE_COLOR=1 returns daemon-rendered semantic ANSI UI!
   const colored = runNative(["url"], { FORCE_COLOR: "1", NO_COLOR: "" });

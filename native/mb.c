@@ -18,7 +18,6 @@
 #else
 #include <sys/socket.h>
 #include <sys/un.h>
-#include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -32,6 +31,7 @@
 #define getcwd_fn getcwd
 #endif
 
+#include <sys/stat.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
