@@ -10,9 +10,9 @@ import { renderAction, renderDoctor, renderError, renderOutput, renderSessions }
 const LAUNCH_FLAGS = new Set([
   "cdp", "headful", "profile", "block", "chrome", "idle", "proxy", "headers", "user-agent",
   "ignore-https-errors", "init-script", "download-path", "color-scheme", "viewport", "extension",
-  "args", "no-auto-dialog",
+  "args", "no-auto-dialog", "allowed-domains", "auto-connect", "capture-flow",
 ]);
-const BOOL_LAUNCH = new Set(["headful", "ignore-https-errors", "no-auto-dialog"]);
+const BOOL_LAUNCH = new Set(["headful", "ignore-https-errors", "no-auto-dialog", "auto-connect", "capture-flow"]);
 const STDOUT_UI = uiFor(process.stdout);
 const STDERR_UI = uiFor(process.stderr);
 
@@ -50,6 +50,9 @@ function configLaunch(cfg: Config): string[] {
   if (cfg.viewport) out.push("--viewport", `${cfg.viewport.width}x${cfg.viewport.height}${cfg.viewport.scale ? `x${cfg.viewport.scale}` : ""}`);
   if (cfg.autoDialog === false) out.push("--no-auto-dialog");
   if (cfg.extraArgs?.length) out.push("--args", JSON.stringify(cfg.extraArgs));
+  if (cfg.profile) out.push("--profile", cfg.profile);
+  if (cfg.autoConnect) out.push("--auto-connect");
+  if (cfg.allowedDomains !== undefined) out.push("--allowed-domains", cfg.allowedDomains.join(","));
   return out;
 }
 
@@ -85,10 +88,32 @@ async function main() {
     }
     for (const ext of splitList(flags.extension)) extraArgs.push(`--load-extension=${ext}`);
     const headers = typeof flags.headers === "string" ? JSON.parse(flags.headers) : undefined;
+    let cdpEndpoint = flags.cdp as string | undefined;
+    if (!cdpEndpoint && flags["auto-connect"]) {
+      const { discoverAutoConnectCdp } = await import("./profiles.js");
+      cdpEndpoint = await discoverAutoConnectCdp();
+    }
+    let userDataDir: string | undefined;
+    let ephemeralProfileDir: string | undefined;
+    if (typeof flags.profile === "string" && flags.profile) {
+      const { resolveProfileOption } = await import("./profiles.js");
+      const resolved = resolveProfileOption(flags.profile);
+      userDataDir = resolved.userDataDir;
+      ephemeralProfileDir = resolved.ephemeralDir;
+      if (resolved.extraArgs.length) extraArgs = [...extraArgs, ...resolved.extraArgs];
+    }
+    let allowedDomains: string[] | undefined;
+    if (flags["allowed-domains"] !== undefined) {
+      if (flags["allowed-domains"] === true || String(flags["allowed-domains"]).trim() === "") {
+        throw new Error("--allowed-domains cannot be empty; omit it to run without domain containment");
+      }
+      allowedDomains = String(flags["allowed-domains"]).split(",").map((s) => s.trim()).filter(Boolean);
+    }
     await runDaemon(session, {
-      cdpEndpoint: flags.cdp as string | undefined,
+      cdpEndpoint,
       headful: !!flags.headful,
-      userDataDir: flags.profile as string | undefined,
+      userDataDir,
+      ephemeralProfileDir,
       executable: flags.chrome as string | undefined,
       block: typeof flags.block === "string" ? flags.block.split(",") : [],
       proxy: flags.proxy as string | undefined,
@@ -101,6 +126,8 @@ async function main() {
       viewport: parseViewport(flags.viewport),
       autoDialog: flags["no-auto-dialog"] ? false : undefined,
       extraArgs: extraArgs.length ? extraArgs : undefined,
+      allowedDomains,
+      captureFlow: !!flags["capture-flow"],
       idleMinutes: flags.idle !== undefined ? Number(flags.idle) : undefined,
       watchOnly: !!flags["watch-only"],
     });
@@ -170,6 +197,12 @@ async function main() {
   }
   if (cmd === "--version" || cmd === "version") { const { VERSION } = await import("./version.js"); console.log(`monad-browser ${VERSION}`); return; }
 
+  if (cmd === "install") {
+    const { installBrowser } = await import("./install.js");
+    const r = await installBrowser({ force: argv.includes("--force"), checkOnly: argv.includes("--check"), full: argv.includes("--full") });
+    console.log(r.installed ? `ok installed Chrome for Testing ${r.version ?? ""} -> ${r.path}` : `ok browser already available: ${r.path}`);
+    return;
+  }
   if (cmd === "doctor") {
     const { doctor, doctorReport } = await import("./doctor.js");
     console.log(STDOUT_UI ? renderDoctor(doctorReport(argv.includes("--fix")), STDOUT_UI) : doctor(argv.includes("--fix")));
@@ -183,16 +216,126 @@ async function main() {
     if (sub === "path") { console.log(skillPath(argv[2] ?? "core")); return; }
     throw new Error("usage: mb skills list | mb skills get <name> | mb skills path [name]");
   }
+  if (cmd === "flow") {
+    const sub = argv[1];
+    if (sub === "list" || sub === "show" || sub === "delete" || sub === "remove") {
+      const { parseArgs } = await import("./commands.js");
+      const { args, flags } = parseArgs(argv.slice(2));
+      const { deleteFlow, listFlows, loadFlow } = await import("./flow.js");
+      if (sub === "list") {
+        const list = listFlows(typeof flags.origin === "string" ? flags.origin : undefined);
+        if (flags.json) { console.log(JSON.stringify({ flows: list })); return; }
+        console.log(list.length ? list.map((f) => `${f.name}\ttier=${f.preferredTier}\t${f.verified ? "verified" : "unverified"}\t${f.origin}${f.params.length ? `\tparams=${f.params.join(",")}` : ""}`).join("\n") : "no saved flows");
+        return;
+      }
+      if (sub === "show") {
+        if (!args[0]) throw new Error("usage: mb flow show <name>");
+        console.log(JSON.stringify(loadFlow(args[0]), null, 2));
+        return;
+      }
+      if (!args[0]) throw new Error("usage: mb flow delete <name>");
+      console.log(`ok deleted flow ${deleteFlow(args[0])}`);
+      return;
+    }
+  }
+  if (cmd === "profiles") {
+    const { discoverChromeProfiles } = await import("./profiles.js");
+    const list = discoverChromeProfiles();
+    if (wantsJson(argv)) { console.log(JSON.stringify({ profiles: list }, null, 2)); return; }
+    if (!list.length) { console.log("no Chrome/Chromium profiles found"); return; }
+    console.log(list.map((p) => `${p.browser}\t${p.displayName}\t(${p.dirName})\t${p.profilePath}`).join("\n"));
+    return;
+  }
+  if (cmd === "auth") {
+    const sub = argv[1];
+    // `auth login` and `auth save-session` run inside the warm browser daemon; everything else runs locally without a daemon.
+    if (sub !== "login" && sub !== "save-session") {
+      const { parseArgs } = await import("./commands.js");
+      const { args, flags } = parseArgs(argv.slice(2));
+      const { captureAuthSession, deleteAuthProfile, getVaultEntry, listAuthProfiles, saveAuthCredentials, toMetadata } = await import("./auth.js");
+      const json = !!flags.json;
+      if (sub === "list") {
+        const list = listAuthProfiles();
+        if (json) { console.log(JSON.stringify({ profiles: list })); return; }
+        if (!list.length) { console.log("no auth profiles"); return; }
+        console.log(list.map((m) => `${m.name}\t${m.kind}\t${m.url}${m.username ? `\tuser=${m.username}` : ""}${m.hasState ? `\tcookies=${m.cookieCount}` : ""}`).join("\n"));
+        return;
+      }
+      if (sub === "show") {
+        if (!args[0]) throw new Error("usage: mb auth show <name> [--json]");
+        const meta = toMetadata(getVaultEntry(args[0]));
+        console.log(json ? JSON.stringify(meta) : `${meta.name} (${meta.kind})\n  url: ${meta.url}\n  origin: ${meta.origin}${meta.username ? `\n  username: ${meta.username}` : ""}\n  password: ${meta.hasPassword ? "(encrypted)" : "none"}\n  session: ${meta.hasState ? `${meta.cookieCount} cookies, ${meta.originCount} origin(s)` : "none"}\n  updated: ${meta.updatedAt}`);
+        return;
+      }
+      if (sub === "delete" || sub === "remove") {
+        if (!args[0]) throw new Error("usage: mb auth delete <name>");
+        const removed = deleteAuthProfile(args[0]);
+        console.log(json ? JSON.stringify({ deleted: removed }) : `ok deleted auth profile ${removed}`);
+        return;
+      }
+      if (sub === "save") {
+        const name = args[0];
+        const url = typeof flags.url === "string" ? flags.url : undefined;
+        const username = typeof flags.username === "string" ? flags.username : undefined;
+        if (!name || !url || !username) throw new Error("usage: mb auth save <name> --url <url> --username <user> [--password-stdin | --password <pass>]");
+        let password = typeof flags.password === "string" ? flags.password : undefined;
+        if (flags["password-stdin"] || (!password && !process.stdin.isTTY)) {
+          const chunks: Buffer[] = [];
+          for await (const c of process.stdin) chunks.push(c as Buffer);
+          password = Buffer.concat(chunks).toString("utf8").replace(/\r?\n$/, "");
+        }
+        if (!password) throw new Error("password required: pipe via stdin with --password-stdin or pass --password");
+        if (typeof flags.password === "string" && !flags["password-stdin"]) {
+          process.stderr.write("warning: passing --password on the command line may expose it in shell history; prefer --password-stdin\n");
+        }
+        const headers = typeof flags.headers === "string" ? JSON.parse(flags.headers) : undefined;
+        const meta = saveAuthCredentials({
+          name, url, username, password,
+          usernameSelector: typeof flags["username-selector"] === "string" ? flags["username-selector"] : undefined,
+          passwordSelector: typeof flags["password-selector"] === "string" ? flags["password-selector"] : undefined,
+          submitSelector: typeof flags["submit-selector"] === "string" ? flags["submit-selector"] : undefined,
+          successSelector: typeof flags["success-selector"] === "string" ? flags["success-selector"] : undefined,
+          headers,
+        });
+        console.log(json ? JSON.stringify(meta) : `ok saved encrypted credentials "${meta.name}" for ${meta.origin}`);
+        return;
+      }
+      if (sub === "capture") {
+        const [name, url] = args;
+        if (!name || !url) throw new Error("usage: mb auth capture <name> <url> [--wait-url GLOB] [--wait-selector CSS] [--timeout ms]");
+        const headers = typeof flags.headers === "string" ? JSON.parse(flags.headers) : undefined;
+        const meta = await captureAuthSession({
+          name, url,
+          waitUrl: typeof flags["wait-url"] === "string" ? flags["wait-url"] : undefined,
+          waitSelector: typeof flags["wait-selector"] === "string" ? flags["wait-selector"] : undefined,
+          timeoutMs: flags.timeout !== undefined ? Number(flags.timeout) : undefined,
+          headers,
+        });
+        console.log(json ? JSON.stringify(meta) : `ok captured encrypted session "${meta.name}" (${meta.cookieCount} cookies, ${meta.originCount} origin(s))`);
+        return;
+      }
+      throw new Error("usage: mb auth <capture|save|login|save-session|list|show|delete> ...");
+    }
+  }
   if (cmd === "read") {
     const { parseArgs } = await import("./commands.js");
     const { args, flags } = parseArgs(argv.slice(1));
     if (args[0]) {
+      let headers: Record<string, string> | undefined;
+      if (typeof flags.auth === "string") {
+        const { getVaultEntry, cookieHeaderForUrl } = await import("./auth.js");
+        const entry = getVaultEntry(flags.auth);
+        headers = { ...(entry.headers ?? {}) };
+        const cookie = cookieHeaderForUrl(entry.state, args[0]);
+        if (cookie) headers.Cookie = cookie;
+      }
       const { readUrl } = await import("./read.js");
       const out = await readUrl(args[0], {
         raw: !!flags.raw, requireMd: !!flags["require-md"], outline: !!flags.outline,
         filter: typeof flags.filter === "string" ? flags.filter : undefined,
         llms: flags.llms === "index" || flags.llms === "full" ? flags.llms : undefined,
         timeoutMs: flags.timeout !== undefined ? Number(flags.timeout) : undefined,
+        headers,
       });
       process.stdout.write(out.endsWith("\n") ? out : out + "\n");
       return;

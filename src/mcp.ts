@@ -20,6 +20,23 @@ const str = (description: string) => ({ type: "string", description });
 const obj = (properties: Record<string, unknown>, required: string[] = []) => ({ type: "object", properties, required, additionalProperties: false });
 const T = "Target: @N ref from a snapshot, text=Label, role=button:Name, or CSS.";
 
+const GLOBAL_FORBIDDEN_FLAGS = new Set([
+  "--session", "--config", "--cdp", "--headful", "--profile", "--chrome", "--proxy",
+  "--allowed-domains", "--ignore-https-errors", "--init-script", "--extension", "--args",
+  "--auto-connect", "--no-sandbox",
+]);
+
+function assertSafeArgv(argv: string[]) {
+  if (!Array.isArray(argv) || !argv.length || argv.some((x) => typeof x !== "string"))
+    throw new Error("argv must be a non-empty string array");
+  for (const a of argv) {
+    if (a === "--") break;
+    const flag = a.split("=", 1)[0];
+    if (GLOBAL_FORBIDDEN_FLAGS.has(flag))
+      throw new Error(`flag ${flag} cannot be passed via MCP tool arguments`);
+  }
+}
+
 export const TOOLS: Tool[] = [
   {
     name: "browser_run",
@@ -31,18 +48,28 @@ export const TOOLS: Tool[] = [
     name: "browser_open",
     description: "Navigate the current tab and return the page snapshot.",
     inputSchema: obj({ url: str("URL or host") }, ["url"]),
-    argv: (a) => ["open", a.url, "-s"],
+    argv: (a) => ["open", "-s", "--", a.url],
   },
   {
     name: "browser_snapshot",
-    description: "Accessibility snapshot with @N refs. diff=true returns only what changed since the last one; full=true resets the diff baseline; json=true returns a compact full/unchanged/delta patch with revisions.",
+    description: "Accessibility snapshot with @N refs. Supports interactive, diff, full, json, viewport, and selector scoping.",
     inputSchema: obj({
       interactive: { type: "boolean", description: "only interactive elements" },
       diff: { type: "boolean" },
       full: { type: "boolean" },
       json: { type: "boolean" },
+      viewport: { type: "boolean", description: "visible viewport only" },
+      selector: str("optional CSS selector or @ref to scope snapshot"),
     }),
-    argv: (a) => ["snapshot", ...(a.interactive ? ["-i"] : []), ...(a.diff ? ["-d"] : []), ...(a.full ? ["--full"] : []), ...(a.json ? ["--json"] : [])],
+    argv: (a) => [
+      "snapshot",
+      ...(a.interactive ? ["-i"] : []),
+      ...(a.diff ? ["-d"] : []),
+      ...(a.full ? ["--full"] : []),
+      ...(a.json ? ["--json"] : []),
+      ...(a.viewport ? ["--viewport"] : []),
+      ...(a.selector ? ["--selector", a.selector] : []),
+    ],
   },
   {
     name: "browser_read",
@@ -53,7 +80,7 @@ export const TOOLS: Tool[] = [
       filter: str("keep sections containing this text"),
       raw: { type: "boolean", description: "return the response body unchanged" },
     }),
-    argv: (a) => ["read", ...(a.url ? [a.url] : []), ...(a.outline ? ["--outline"] : []), ...(a.filter ? ["--filter", a.filter] : []), ...(a.raw ? ["--raw"] : [])],
+    argv: (a) => ["read", ...(a.outline ? ["--outline"] : []), ...(a.filter ? ["--filter", a.filter] : []), ...(a.raw ? ["--raw"] : []), ...(a.url ? ["--", a.url] : [])],
   },
   {
     name: "browser_get",
@@ -63,7 +90,7 @@ export const TOOLS: Tool[] = [
       target: str("optional @N/selector for element queries"),
       name: str("attribute name for attr"),
     }, ["what"]),
-    argv: (a) => ["get", a.what, ...(a.target ? [a.target] : []), ...(a.name ? [a.name] : [])],
+    argv: (a) => ["get", "--", a.what, ...(a.target ? [a.target] : []), ...(a.name ? [a.name] : [])],
   },
   {
     name: "browser_find",
@@ -75,56 +102,56 @@ export const TOOLS: Tool[] = [
       text: str("value for fill"),
       name: str("accessible-name filter for role"),
     }, ["locator", "value", "action"]),
-    argv: (a) => ["find", a.locator, a.value, a.action, ...(a.text !== undefined ? [a.text] : []), ...(a.name ? ["--name", a.name] : [])],
+    argv: (a) => ["find", ...(a.name ? ["--name", a.name] : []), "--", a.locator, a.value, a.action, ...(a.text !== undefined ? [a.text] : [])],
   },
   {
     name: "browser_check",
     description: "Check or uncheck a checkbox/radio (checked=false unchecks).",
     inputSchema: obj({ target: str("element"), checked: { type: "boolean" } }, ["target"]),
-    argv: (a) => [a.checked === false ? "uncheck" : "check", a.target],
+    argv: (a) => [a.checked === false ? "uncheck" : "check", "--", a.target],
   },
   {
     name: "browser_click",
     description: `Click (auto-waits until actionable) and return what changed. ${T}`,
     inputSchema: obj({ target: str("element"), double: { type: "boolean" } }, ["target"]),
-    argv: (a) => ["click", a.target, ...(a.double ? ["--count", "2"] : []), "-s"],
+    argv: (a) => ["click", ...(a.double ? ["--count", "2"] : []), "-s", "--", a.target],
   },
   {
     name: "browser_fill",
     description: `Clear and fill a field; submit=true presses Enter. Returns what changed. ${T}`,
     inputSchema: obj({ target: str("field"), text: str("value"), submit: { type: "boolean" } }, ["target", "text"]),
-    argv: (a) => ["fill", a.target, a.text, ...(a.submit ? ["--submit"] : []), "-s"],
+    argv: (a) => ["fill", ...(a.submit ? ["--submit"] : []), "-s", "--", a.target, a.text],
   },
   {
     name: "browser_press",
     description: "Press a key or chord (Enter, Tab, Escape, Control+a) and return what changed.",
     inputSchema: obj({ key: str("key") }, ["key"]),
-    argv: (a) => ["press", a.key, "-s"],
+    argv: (a) => ["press", "-s", "--", a.key],
   },
   {
     name: "browser_select",
     description: `Choose option(s) in a <select>. ${T}`,
     inputSchema: obj({ target: str("select"), values: { type: "array", items: { type: "string" } } }, ["target", "values"]),
-    argv: (a) => ["select", a.target, ...a.values],
+    argv: (a) => ["select", "--", a.target, ...a.values],
   },
   {
     name: "browser_text",
     description: "Visible text of the page or one element (for reading content).",
     inputSchema: obj({ target: str("optional element") }),
-    argv: (a) => ["text", ...(a.target ? [a.target] : [])],
+    argv: (a) => ["text", ...(a.target ? ["--", a.target] : [])],
   },
   {
     name: "browser_screenshot",
     description: "Screenshot of the viewport (or full page) as an image.",
     inputSchema: obj({ full: { type: "boolean" } }),
-    argv: (a) => ["screenshot", a.__path, "--jpeg", ...(a.full ? ["--full"] : [])],
+    argv: (a) => ["screenshot", "--jpeg", ...(a.full ? ["--full"] : []), "--", a.__path],
     image: true,
   },
   {
     name: "browser_command",
-    description: "Any monad-browser CLI command as argv, e.g. [\"tabs\"], [\"back\"], [\"cookies\"], [\"network\",\"requests\"], [\"set\",\"viewport\",\"390\",\"844\"], [\"upload\",\"@3\",\"a.pdf\"], [\"pdf\",\"out.pdf\"], [\"diff\",\"snapshot\"].",
+    description: "Any monad-browser CLI command as argv, e.g. [\"tabs\"], [\"back\"], [\"cookies\"], [\"network\",\"requests\"], [\"flow\",\"list\"], [\"webmcp\",\"list\"], [\"diff\",\"snapshot\"].",
     inputSchema: obj({ argv: { type: "array", items: { type: "string" } } }, ["argv"]),
-    argv: (a) => a.argv,
+    argv: (a) => { assertSafeArgv(a.argv); return a.argv; },
   },
 ];
 

@@ -27,5 +27,6 @@ export function assertSession(session: string) {
     throw new Error(`invalid session name: ${session} (cannot contain \\ / : * ? " < > | or control characters)`);
 }
 
-export type Request = { argv: string[]; cwd: string };
-export type Response = { ok: boolean; out?: string; error?: string; ms?: number };
+export type RequestTty = { color: boolean; unicode: boolean; width: number };
+export type Request = { argv: string[]; cwd: string; tty?: RequestTty };
+export type Response = { ok: boolean; out?: string; error?: string; ms?: number; rendered?: boolean };

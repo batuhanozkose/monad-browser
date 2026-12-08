@@ -60,7 +60,7 @@ jobs:
           fi
       - name: e2e tests
         if: steps.chrome.outputs.found == 'true'
-        run: node --test test/e2e.test.mjs
+        run: node --test test/e2e.test.mjs test/v03.test.mjs
       - name: watch render e2e
         if: steps.chrome.outputs.found == 'true'
         run: node --test --test-name-pattern='render uses Chrome' test/watch-e2e.test.mjs
@@ -159,7 +159,7 @@ jobs:
         run: node test/matrix.mjs --install
 
   native:
-    name: native client (Go)
+    name: native client (C11 & Go)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -168,6 +168,8 @@ jobs:
         with:
           go-version: "1.22"
           cache-dependency-path: native/go.mod
+      - name: build C11 thin client
+        run: cc -std=c11 -O2 -Wall -Wextra -o /tmp/mb-c native/mb.c && ls -lh /tmp/mb-c
       - run: go vet ./...
         working-directory: native
       - run: go build ./...

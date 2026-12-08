@@ -255,8 +255,8 @@ export function renderAction(text: string, ui: Ui, ms?: number): string {
 
 const ACTION_COMMANDS = new Set([
   "open", "click", "fill", "type", "press", "select", "check", "uncheck", "hover", "scroll",
-  "scrollintoview", "focus", "highlight", "drag", "upload", "download", "pdf", "screenshot",
-  "back", "forward", "reload", "wait", "state", "set", "block", "cookies", "storage",
+  "scrollintoview", "focus", "highlight", "drag", "upload", "choose-files", "download", "pdf", "screenshot",
+  "back", "forward", "reload", "wait", "state", "auth", "flow", "live", "set", "block", "cookies", "storage",
   "network", "dialog", "profiler", "trace", "keyboard", "keydown", "keyup", "mouse", "find",
 ]);
 

@@ -103,17 +103,20 @@ monad now keeps the same content as agent-browser by default (Wikipedia 47% → 
 
 | | monad-browser | agent-browser | Playwright MCP / CLI | Chrome DevTools MCP | dev-browser | ego lite | browser-use CLI 3.0 | Stagehand v3 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Runtime | Node ≥22 daemon + native Go client | Rust binary | Node, Playwright | Node, Puppeteer | Rust CLI + QuickJS sandbox, Playwright daemon | macOS app (custom Chromium) + Node helpers | Python 3.11+ | TS (Python/Go SDKs) |
+| Runtime | Node ≥22 daemon + 36 KB C11 client (Go fallback) | Rust binary | Node, Playwright | Node, Puppeteer | Rust CLI + QuickJS sandbox, Playwright daemon | macOS app (custom Chromium) + Node helpers | Python 3.11+ | TS (Python/Go SDKs) |
 | Browser link | raw CDP | CDP | Playwright protocol | CDP | Playwright over CDP | in-browser `ego` runtime | CDP harness | CDP ("Understudy") |
 | Linux / headless / Docker | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ (macOS; Windows beta) | ✓ | ✓ (+ Browserbase cloud) |
-| Agent interface | CLI + MCP + JS batch (`run`) | CLI + `batch` | MCP tools / CLI + `run-code` | MCP tools | JS scripts only | JS scripts only | Python exec (CLI/MCP) | SDK; MCP via Browserbase |
+| Agent interface | CLI + MCP + JS batch (`run`) + TS SDK | CLI + `batch` | MCP tools / CLI + `run-code` | MCP tools | JS scripts only | JS scripts only | Python exec (CLI/MCP) | SDK; MCP via Browserbase |
 | Needs an LLM inside the tool | no | no | no | no | no | no | no (library agent: yes) | yes (act/extract/observe) |
-| Refs | `@N`, self-healing by role/name | `@eN` | `eN` / `fNeN` | `uid` | Playwright locators | SDK refs; stale ref ⇒ re-snapshot | indices / CDP | natural language |
+| Refs | `@N`, safe healing + disambiguation hints | `@eN` + hints | `eN` / `fNeN` | `uid` | Playwright locators | SDK refs; stale ref ⇒ re-snapshot | indices / CDP | natural language |
 | Inline compact rows | ✓ | – | – | – | – | – | – | – |
+| Scoped snapshots (`--viewport`/`--selector`) | ✓ (7 ms in-page walker) | ✓ (`-s`) | – | – | – | ✓ (viewport/subtree) | – | – |
 | Snapshot diff | ✓ (`-d`, action `-s`) | ✓ (`diff snapshot`) | – | – | – | partial snapshots | – | – |
 | Action returns page state | ✓ (diff) | ✗ (`✓ Done`) | ✓ (written to a .yml file) | opt-in `includeSnapshot` | – | – | – | – |
-| iframes in snapshot | ✓ (same-origin + out-of-process, refs work inside) | – | ✓ (frame refs) | – | ✓ | ✓ (headline feature) | – | ✓ (`deepLocator`) |
-| Save / load auth state | ✓ | ✓ | ✓ | isolated contexts | via browser profile | real Chrome profile | real Chrome profile | Browserbase contexts |
+| iframes + Shadow DOM | ✓ (same-origin + OOP + open Shadow DOM) | ✓ | ✓ (frame refs) | – | ✓ | ✓ | – | ✓ (`deepLocator`) |
+| Auth Vault / Chrome Profiles | ✓ (AES-256-GCM vault + `auth capture` + `--profile Default` + `--auto-connect`) | ✓ | state files | isolated contexts | via browser profile | real Chrome profile | real Chrome profile | Browserbase contexts |
+| Watch 2.0 (Auth Dashboards / API / Visual) | ✓ (3-tier HTTP/API/Render + auto-reauth) | – | – | – | – | – | – | – |
+| Saved Flows / WebMCP / Live View | ✓ (`mb flow` + `mb webmcp` + `mb live`) | ✓ | – | – | – | `page.fetch()` + visual UI | – | – |
 | Parallel isolated sessions | ✓ (`--session`) | ✓ | ✓ | ✓ | named browsers | ✓ (Spaces) | ✓ | ✓ |
 | MCP schema tokens | 761 (10 tools) | – | 3.7k (25 tools) | 5.5k (30 tools) | – | – | 2 tools | 6 tools |
 | Skill / instructions tokens | 581 | 714 stub (+8.2k full core) | 3.7k (CLI skill) | – | – | 4.5k SKILL + 4.2k API | – | – |
@@ -133,9 +136,31 @@ ego lite publishes its own benchmark claiming up to 2.5× faster than agent-brow
 - **Settle tuned** (fixed): only Document/Script/XHR/Fetch/Stylesheet traffic gates settling, traffic from before the action needs no quiet window, `goto` waits 50 ms of quiet instead of 250 ms. Scripted form task 583 → 300 ms.
 - **Proxy bypass** (fixed): `<-loopback>` had been sending localhost through the upstream proxy.
 
-## 4. Where monad still loses
+## 4. v0.3.0 Performance, Memory & Accuracy Upgrades
 
-- **Click latency**: 31 ms vs agent-browser 24 ms (CLI). monad waits one tick to catch navigations and returns a diff; agent-browser returns `✓ Done` immediately.
-- **Multi-navigation scripts**: `run` books task 613 ms vs agent-browser `batch` 437 ms (was 725 ms).
-- **Fewer calls, more tokens on navigation tasks**: actions return the new page, so hn/wiki tasks read more tokens than agent-browser, which re-snapshots only on demand; total calls 12 vs 24.
-- **wiki-search is flaky for every tool** (Wikipedia's search box is swapped for a Codex combobox on focus): this run monad CLI and agent-browser failed it once, monad MCP passed.
+Measured 2026-12-08 on macOS arm64 against Chrome 158 (local fixtures + live Wikipedia `Special:Search`), comparing **v0.2.0** vs **v0.3.0** back-to-back on the exact same machine:
+
+| Metric | v0.2.0 | v0.3.0 | Improvement |
+| --- | --- | --- | --- |
+| Warm CLI `mb url` | 30.41 ms (Node) | **1.99 ms** (36 KB C11 client) | **15.3× faster** |
+| Warm CLI `mb click @5` | 34.25 ms (Node) | **5.17 ms** (C11 + CDP pipeline) | **6.6× faster** |
+| Core `click()` latency | 17.17 ms | **3.71 ms** | **4.6× faster** (mouse dispatch 16.1 → 0.33 ms) |
+| Core `open()` latency (local) | 14.82 ms | **5.90 ms** | **2.5× faster** |
+| Core `fill()` latency | 3.09 ms | **2.11 ms** | **1.5× faster** |
+| 4,500-node page `--viewport` snapshot | 248.82 ms · 127.6 KB | **7.01 ms · 2.8 KB** | **35.5× faster · 45.5× fewer bytes** |
+| 20× `renderHtml()` CDP listener leak | +15/tab (18 → 318) | **0/tab (18 → 18)** | **100% leak-free** |
+| 2,000-line heavy Myers diff | 23.35 ms | **11.46 ms** | **2.0× faster** (bounded memory) |
+| Native thin client binary size | ~2,800 KB (Go) | **36 KB** (C11) | **78× smaller** |
+| Wikipedia `Special:Search` (Codex combobox) | Flaky (0/1 CLI) | **3 / 3 (100%)** | **Deterministic pass** |
+
+Key root-cause fixes that drove v0.3.0:
+- **CDP mouse/key FIFO pipelining** eliminated Chrome's 16 ms compositor stall between `mouseMoved` and `mousePressed`.
+- **Event-driven `goto`/`pageReady`/`settle`/`networkIdle`** replaced all `while + sleep(10)` polling loops.
+- **In-page `--viewport` fast walker** avoids fetching a 20k-node full `AXTree` when only visible controls are needed.
+- **Isolated `BrowserContext` rendering & full `unsubs`/`Runtime.releaseObject` cleanup** eliminated the 15-listener-per-tab leak and renderer `objectId` leak.
+- **Hidden/0×0 OOP iframe early skip** prevents fetching `AXTree` and `DOMSnapshot` for invisible ad/tracker iframes.
+- **Early Auth-Expiry Guard** in Watch 2.0 catches HTTP 401/403 and `/login` redirects immediately before `--wait-for` timeouts (5.1× faster expired-dashboard checks, zero false alarms).
+
+## 5. Where monad still loses (historical 2026-10-09 cross-tool run)
+
+- **Fewer calls, more tokens on navigation tasks**: actions with `-s` return the new page, so navigation-heavy tasks read more tokens than agent-browser (which re-snapshots only on demand), while cutting total agent tool calls in half (12 vs 24). Use `--viewport` or omit `-s` when navigating through intermediate pages.

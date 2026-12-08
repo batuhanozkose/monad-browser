@@ -1,9 +1,10 @@
 // Find and launch a local Chrome/Chromium in headless mode, or attach to a running one.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir, homedir, platform } from "node:os";
 import { delimiter, join } from "node:path";
 import type { Server } from "node:net";
+import { stateDir } from "./paths.js";
 import { startProxyRelay } from "./proxy-relay.js";
 
 export type ProxyAuth = { username: string; password: string };
@@ -45,19 +46,23 @@ function resolveExecutable(nameOrPath: string): string | undefined {
   return undefined;
 }
 
-/** Candidate Chrome/Chromium/Edge binaries for a platform, without touching the filesystem. */
-export function chromeCandidates(platform: NodeJS.Platform, env: NodeJS.ProcessEnv = process.env): string[] {
-  if (platform === "darwin") {
-    return [
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      "/Applications/Chromium.app/Contents/MacOS/Chromium",
-      "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+/** Candidate Chrome/Chromium/Edge/Brave/Arc/Vivaldi binaries for a platform, without touching the filesystem. */
+export function chromeCandidates(plat: NodeJS.Platform, env: NodeJS.ProcessEnv = process.env): string[] {
+  const home = env.HOME || env.USERPROFILE || homedir();
+  if (plat === "darwin") {
+    const apps = ["/Applications", join(home, "Applications")];
+    const names = [
+      ["Google Chrome.app", "Google Chrome"],
+      ["Chromium.app", "Chromium"],
+      ["Google Chrome Canary.app", "Google Chrome Canary"],
+      ["Brave Browser.app", "Brave Browser"],
+      ["Microsoft Edge.app", "Microsoft Edge"],
+      ["Arc.app", "Arc"],
+      ["Vivaldi.app", "Vivaldi"],
     ];
+    return apps.flatMap((dir) => names.map(([app, bin]) => join(dir, app, "Contents", "MacOS", bin)));
   }
-  if (platform === "win32") {
-    // PROGRAMFILES etc. are normally set, but a stripped-down service environment may omit them;
-    // never build a literal "undefined\Google\..." path.
+  if (plat === "win32") {
     const roots = [env.PROGRAMFILES, env["PROGRAMFILES(X86)"], env.PROGRAMW6432, env.LOCALAPPDATA]
       .filter((p): p is string => !!p);
     return [...new Set(roots.flatMap((root) => [
@@ -65,15 +70,57 @@ export function chromeCandidates(platform: NodeJS.Platform, env: NodeJS.ProcessE
       join(root, "Google", "Chrome Beta", "Application", "chrome.exe"),
       join(root, "Google", "Chrome SxS", "Application", "chrome.exe"),
       join(root, "Chromium", "Application", "chrome.exe"),
+      join(root, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
       join(root, "Microsoft", "Edge", "Application", "msedge.exe"),
+      join(root, "Vivaldi", "Application", "vivaldi.exe"),
     ]))];
   }
   return [
     "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome",
     "/usr/bin/google-chrome-stable", "/snap/bin/chromium", "/opt/google/chrome/chrome",
+    "/usr/bin/brave-browser", "/opt/brave.com/brave/brave",
     "/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable", "/opt/microsoft/msedge/msedge",
-    join(homedir(), "chromium-root/usr/lib/chromium/chromium"),
+    "/usr/bin/vivaldi", "/usr/bin/vivaldi-stable",
+    join(home, "chromium-root/usr/lib/chromium/chromium"),
   ];
+}
+
+/** Scan ~/.monad-browser/browsers, Playwright cache, and Puppeteer cache as fallback browsers. */
+function findCachedBrowser(): string | undefined {
+  const home = homedir();
+  const plat = platform();
+  const roots = [
+    join(stateDir(), "browsers"),
+    plat === "darwin" ? join(home, "Library", "Caches", "ms-playwright")
+      : plat === "win32" ? join(process.env.LOCALAPPDATA || join(home, "AppData", "Local"), "ms-playwright")
+      : join(home, ".cache", "ms-playwright"),
+    join(home, ".cache", "puppeteer", "chrome"),
+  ];
+  const bins = plat === "darwin"
+    ? new Set(["Google Chrome for Testing", "chrome-headless-shell", "Chromium", "Google Chrome"])
+    : plat === "win32"
+      ? new Set(["chrome.exe", "chrome-headless-shell.exe"])
+      : new Set(["chrome", "chrome-headless-shell"]);
+
+  for (const root of roots) {
+    if (!existsSync(root)) continue;
+    const stack: [string, number][] = [[root, 0]];
+    while (stack.length) {
+      const [dir, depth] = stack.pop()!;
+      if (depth > 6) continue;
+      let entries: string[];
+      try { entries = readdirSync(dir); } catch { continue; }
+      for (const name of entries) {
+        const p = join(dir, name);
+        try {
+          const st = statSync(p);
+          if (st.isDirectory()) stack.push([p, depth + 1]);
+          else if (st.isFile() && bins.has(name)) return p;
+        } catch { /* ignore */ }
+      }
+    }
+  }
+  return undefined;
 }
 
 export function findChrome(): string | undefined {
@@ -82,7 +129,7 @@ export function findChrome(): string | undefined {
     const found = resolveExecutable(env);
     if (found) return found;
   }
-  return chromeCandidates(platform()).find(isFile);
+  return chromeCandidates(platform()).find(isFile) ?? findCachedBrowser();
 }
 
 export const DEFAULT_ARGS = [

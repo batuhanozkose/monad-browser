@@ -38,8 +38,8 @@ mb stop
 ```
 
 The first command launches Chrome and a per-session daemon; every command after that is a single
-local-socket round trip (a unix socket, or a named pipe on Windows), so a warm `mb` call costs
-roughly 40 ms.
+local-socket round trip (a unix socket, or a named pipe on Windows) through a **36 KB C11 native
+thin client**, so a warm `mb` call costs **~2–5 ms**.
 
 ## Quick start
 
@@ -58,13 +58,14 @@ npm run build          # tsc -> dist/
 npm link               # put `mb` on your PATH
 ```
 
-> Chrome or Chromium must be installed. `mb` finds the usual locations; point it elsewhere with
-> `MONAD_CHROME=/path/to/chrome` (a bare command name such as `chrome` also works).
-> `npm run build:native` is optional — it compiles the Go thin client for a faster hot path.
+> Chrome, Chromium, Brave, Edge, Arc or Vivaldi is found automatically (including `~/Applications`,
+> Playwright and Puppeteer caches); point it elsewhere with `MONAD_CHROME=/path/to/chrome`, or run
+> `mb install` to download Chrome for Testing automatically.
+> `npm run build:native:host` compiles the **36 KB C11 thin client** (~2 ms warm calls) with `cc`/`clang`;
+> `npm run build:native` cross-compiles all platforms when Go is installed.
 >
-> On Windows, `mb` runs on Node (the Go thin client is built for Linux/macOS); Chrome, Edge or
-> Chromium is found automatically. Installs with `--ignore-scripts` work the same way, so npm 12's
-> default script policy does not break the launcher.
+> Installs with `--ignore-scripts` work cleanly on every OS because `bin/mb` resolves optional
+> per-platform packages (`@monad-browser/<os>-<arch>`), packaged `bin/native/` binaries, or Node.
 
 A real session — open Hacker News, list the interactive elements, follow one story:
 
@@ -101,23 +102,34 @@ Three concepts are doing the work here:
 - **Zero runtime dependencies.** Only the Node standard library, plus an optional native client
   compiled from the Go source in [`native/`](native/).
 
-**Also included**
+**Also included (v0.3.0)**
 
-- Diff snapshots (`snapshot -d`, or `-s` on any action) with an exact Myers line diff, revisions,
-  `--full` baseline reset, and an optional compact `--json` patch.
-- Same-process **and out-of-process (cross-site) iframes** in the snapshot, with working refs,
-  clicks and fills inside them.
-- Sessions (`--session`), saved auth state (`state save/load`), tabs, console capture.
-- Targeted queries (`get`, `is`, `find`), form helpers (`check`, `upload`, `download`, `pdf`,
-  `drag`), and annotated or change-only screenshots.
-- Cookies, localStorage/sessionStorage, request inspection, request routes/aborts, viewport and
-  device emulation, media/offline/header/geo overrides.
-- Optional **snapshot cache** (`mb snapshot --cache`, `--cache-ms N`, `MONAD_SNAPSHOT_CACHE_MS`):
-  reuse the last snapshot while the page is unchanged, guarded by a MutationObserver version;
-  off by default.
-- Proxies with credentials via a local relay that injects `Proxy-Authorization`.
-- Resource blocking (`--block image,font,media`) to make pages cheaper.
-- Attach to an existing Chrome (`--cdp <ws|port>`) or run headful (`--headful`).
+- **Scoped snapshots & disambiguation hints:** `--viewport` (ultra-fast in-page walker, ~7 ms &
+  45× smaller on huge pages), `--selector <css>`, `--root @N`, plus automatic `testid`/`#id`/row
+  context hints for unnamed or duplicate controls.
+- **Shadow DOM piercing** across CSS selectors, `label=`, `placeholder=`, `testid=`, `nth=`, and
+  `get count`, plus strict form preconditions with structured error codes (`not_editable`,
+  `read_only`, `disabled`, `not_checkable`, `ambiguous`, `not_multiple`, `malformed_value`) and
+  native `date`/`time`/`color`/`range` fill.
+- **Encrypted Auth Vault (AES-256-GCM) & Human Handoff:** `mb auth capture <name> <url>` for
+  SSO/2FA/Passkey logins, `mb auth save --password-stdin` (LLM never sees passwords), `mb auth login`,
+  safe Chrome profile snapshots (`mb profiles`, `--profile Default`), and `--auto-connect`.
+- **Watch 2.0:** 3-tier execution (Auth HTTP + `ETag/304` → Network API auto-promotion → isolated
+  Chrome `BrowserContext` with `--wait-for`, `--script`, and `visual:` pixel diff), Auth-Expiry
+  Guard + `--auto-reauth`, `increased`/`decreased`/`delta > 10%` conditions, `--confirm`/`--cooldown`,
+  `MB_WATCH_*` exec env + JSON stdin, Slack/Discord/Telegram/ntfy/JSON/OS notifications, and
+  `watch test|pause|resume|edit|history`.
+- **Saved Flows (`mb flow`):** record once, replay via direct HTTP → in-page `fetch()` → UI fallback
+  with `--param`, `--where`, `--fields`, `--limit`.
+- **WebMCP & Live View:** auto-discovery and invocation of `navigator.modelContext` tools
+  (`mb webmcp list|invoke`), and a zero-dep localhost screencast + interactive handoff UI (`mb live`).
+- **Containment & safety:** `--allowed-domains` allowlist, MCP flag-injection guard, protected
+  user tabs when attached via `--cdp`/`--auto-connect`, and zero CDP listener/objectId leaks.
+- **Programmatic TypeScript/JS SDK:** `import { Browser, addWatch, loginWithVault } from "monad-browser"`.
+- Diff snapshots (`snapshot -d`, or `-s` on any action) with bounded Myers line diff, revisions,
+  `--full` baseline reset, and compact `--json` patch; same-process and out-of-process iframes;
+  `choose-files`, `keyboard paste`, `tab keep live|throttled|frozen`, `screenshot --if-changed --threshold`,
+  proxies with credentials, resource blocking, and `mb install`.
 
 ## Benchmarks
 
@@ -373,7 +385,14 @@ width for tests or unusual multiplexers. The ASCII set never changes meaning: `o
 | `console` · `profiler start\|stop` · `trace start\|stop` | page errors/warnings · CPU profile · DevTools trace |
 | `block <image,font,media,stylesheet\|none>` | block resource types for new tabs |
 | `url` · `cdp <Domain.method> [json]` | current title/url · raw CDP on the current tab |
-| `run '<js>' \| run --file f.js \| run -` | one-turn multi-step plan |
+| `run '<js>' \| run --file f.js \| run -` | one-turn multi-step plan (includes `fetch()`, `chooseFiles()`, `paste()`, `receipt()`, `tabKeep()`, `authLogin()`, `flowRun()`, `webmcpInvoke()`) |
+| `auth capture\|save\|login\|save-session\|list\|show\|delete` | AES-256-GCM encrypted auth vault & human-in-the-loop SSO/2FA session capture |
+| `profiles [--json]` | list local Chrome/Brave/Edge/Arc profiles for safe `--profile <name>` reuse |
+| `flow record\|steps\|save\|run\|list\|show\|delete` | record once, replay via direct HTTP -> in-page fetch -> UI fallback |
+| `webmcp list\|invoke` | auto-discover and call page `navigator.modelContext` WebMCP tools |
+| `live [start\|stop\|status] [--port 4848]` | zero-dep local screencast live view & interactive remote human handoff |
+| `choose-files <trigger> <file...>` | click a dynamic file-chooser trigger and attach files |
+| `install [--full\|--force\|--check]` | download Chrome for Testing automatically if no local browser is found |
 | `help [--all\|<command>]` | compact command map · full list · flags and examples |
 | `mcp` | run as an MCP server over stdio |
 | `doctor [--fix]` · `skills list\|get\|path` | diagnostics · version-matched agent skills |
@@ -386,46 +405,61 @@ Aliases: `goto` / `navigate` → `open`, `snap` → `snapshot`, `js` → `eval`,
 Global options come before the command:
 
 ```sh
-mb --session work open x.com      # isolated browser per session
-mb --headful open x.com           # visible window
-mb --cdp 9222 open x.com          # attach to an existing Chrome
-mb --profile ./chrome-data open x.com   # persistent profile
-mb --block image,font open x.com  # block resources
+mb --session work open x.com            # isolated browser per session
+mb --headful open x.com                 # visible window
+mb --cdp 9222 open x.com                # attach to an existing Chrome (user tabs protected)
+mb --auto-connect open x.com            # auto-discover running Chrome via DevToolsActivePort
+mb --profile Default open x.com         # safe read-only snapshot of your Chrome profile (skips caches)
+mb --profile ./chrome-data open x.com   # persistent custom profile directory
+mb --allowed-domains x.com,api.x.com open x.com   # strict domain containment
+mb --capture-flow open x.com            # record commands + JSON APIs for `mb flow save`
+mb --block image,font open x.com        # block resources
 mb --headers '{"Authorization":"Bearer …"}' open x.com
-mb --viewport 390x844 open x.com  # mobile layout
-mb --no-auto-dialog open x.com    # inspect dialogs before accepting
+mb --viewport 390x844 open x.com        # mobile layout
+mb --no-auto-dialog open x.com          # inspect dialogs before accepting
 ```
 
 `monad-browser.json` (project) and `~/.monad-browser/config.json` (user) hold defaults such as
 `chrome`, `headful`, `idleMinutes`, `block`, `proxy`, `headers`, `viewport`, `downloadPath`, and
 `screenshotDir`; `--config <path>` selects another file. CLI flags and environment variables win.
 
-## Watch
+## Watch 2.0
 
-`mb watch` checks a page, an RSS/Atom feed or a GitHub release feed on a timer and stays quiet
-until a condition fires. The check itself is Chrome-less by default: it uses the same HTTP/read
-path as `mb read`, so a watcher costs a request, not a browser.
+`mb watch` monitors authenticated dashboards, pages, internal JSON APIs, visual charts, RSS/Atom
+feeds, and GitHub releases with a 3-tier execution engine:
+
+1. **Tier 1 — Authenticated HTTP + `ETag` / `304 Not Modified`** (zero Chrome, ~30–50 ms).
+2. **Tier 2 — Network API auto-promotion (`--extract network:**/api/stats:data.revenue`)**: captures
+   the dashboard's internal JSON endpoint once via Chrome, then polls it directly over authenticated HTTP.
+3. **Tier 3 — Isolated Chrome `BrowserContext` (`--render`, `--wait-for`, `--script`, `visual:`)**:
+   runs in a leak-free throwaway context with Shadow DOM + live DOM extraction and **Auth-Expiry Guard**
+   (detects 401/403 or login redirects without false alarms; auto-reauthenticates with `--auto-reauth`).
 
 ```sh
-# Page: watch one CSS-selected value, wake only when it says "down"
-mb watch add https://example.com/status --kind page --extract 'css:#status' \
-  --condition 'contains "down"' --every 5m
+# 1. Capture a logged-in dashboard session once (SSO / 2FA / Passkey -> AES-256-GCM vault)
+mb auth capture my-dash https://dashboard.company.com
 
-# RSS: wake only when a new entry mentions security
-mb watch add https://example.com/feed.xml --kind rss \
-  --condition 'contains "security"' --every 15m
+# 2. Dry-run extraction before saving
+mb watch test https://dashboard.company.com/metrics --auth my-dash --render \
+  --wait-for 'css:#kpi' --extract 'css:#kpi'
 
-# GitHub releases: owner/repo becomes https://github.com/owner/repo/releases.atom
-mb watch add golang/go --kind release --condition 'matches /^v1\./' --every 1h
+# 3. Watch dashboard API with percentage delta, anti-flapping confirm, and Slack/JSON/OS notify
+mb watch add https://dashboard.company.com/metrics --name revenue \
+  --auth my-dash --auto-reauth --extract 'network:**/api/metrics:data.revenue' \
+  --condition 'delta > 10%' --confirm 2 --cooldown 30m --every 5m \
+  --notify https://hooks.slack.com/services/... --exec './on-change.sh'
 
-# JSON API: extract a path and compare a number
-mb watch add https://example.com/api/price --kind page --extract 'json:data.price' \
-  --condition '< 100' --every 10m
+# Visual canvas/chart diff watch
+mb watch add https://dashboard.company.com/charts --auth my-dash \
+  --extract 'visual:#chart' --threshold 0.05 --every 15m
 
 mb watch list
 mb watch check all       # check now; prints only what fired
-mb watch logs            # fired/error/baseline events
-mb watch remove status
+mb watch pause revenue   # pause / resume / edit / history
+mb watch resume revenue
+mb watch history revenue # value timeline from watch-logs/*.jsonl
+mb watch logs            # fired/error/auth-expired/baseline events
+mb watch remove revenue
 mb watch run             # foreground loop for CI/systemd (Ctrl-C to stop)
 ```
 
@@ -443,6 +477,9 @@ condition fires on the **transition** into the condition. Feeds look at new entr
 | `matches /re/` | the value changes and the regex matches (flags `i`, `m`, `s`, `u`) |
 | `> 10` · `>= 10` · `< 5` · `<= 5` | the first number in the value crosses the threshold |
 | `== 0` · `!= 0` | numeric equality when both sides are numbers, otherwise case-insensitive text |
+| `increased` · `decreased` | numeric value moves strictly up or down |
+| `delta > 10%` · `delta < -50` | percentage or absolute numeric change crosses the threshold |
+| `present` · `missing` | value transitions from empty to non-empty (or vice versa) |
 
 Numeric comparisons read the first number, so `Price: 1,250.00 USD` compares as `1250`. `--extract`
 is `text` (default), `css:<selector>` (a small built-in selector engine: tag, `#id`, `.class`,
@@ -536,15 +573,63 @@ mb install-skill --dir ./x    # anywhere
 mb install-skill --print      # stdout
 ```
 
+## Auth Vault, Profiles, Flows, WebMCP & Live View
+
+```sh
+# Capture an SSO / 2FA / Passkey session once into the AES-256-GCM vault
+mb auth capture prod https://app.company.com
+mb auth login prod                         # restore cookies + multi-origin storage without overwriting token refreshes
+
+# Or store credentials so the LLM never sees your password
+echo "$PASS" | mb auth save admin --url https://app.company.com/login --username me --password-stdin
+
+# Reuse your local Chrome profile safely (copies auth state, skips GBs of Cache, never locks Chrome)
+mb profiles
+mb --profile Default open https://app.company.com
+
+# Auto-attach to a running Chrome with remote debugging (user tabs protected unless --force)
+mb --auto-connect tabs
+
+# Record a workflow once, replay over direct HTTP -> in-page fetch -> UI fallback
+mb flow record start
+mb open https://app.company.com/search && mb fill '#q' 'cats' && mb click '#go'
+mb flow save search --param q=cats
+mb flow run search --param q=dogs --where status=open --fields id,title --limit 5
+
+# Discover and call page WebMCP tools (auto-announced in snapshots)
+mb webmcp list
+mb webmcp invoke search '{"q":"monad"}'
+
+# Watch or take over a headless browser from any local browser tab (solve 2FA/CAPTCHA live)
+mb live start --port 4848
+```
+
+## Programmatic SDK
+
+```ts
+import { Browser, addWatch, loginWithVault } from "monad-browser";
+
+const browser = new Browser({ allowedDomains: ["example.com"] });
+await browser.start();
+await browser.goto("https://example.com");
+console.log(await browser.snapshot({ viewportOnly: true }));
+await browser.close();
+```
+
 ## Environment variables
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `MONAD_CHROME` | auto-detected | path to the browser executable |
+| `MONAD_CHROME` | auto-detected | path to the browser executable (or run `mb install`) |
 | `MONAD_NO_SANDBOX` | – | set to `1` to pass `--no-sandbox` (containers, root) |
 | `MONAD_IDLE_MINUTES` | `30` | shut the daemon down after this long idle |
-| `MONAD_HOME` | `~/.monad-browser` | state directory (sockets, pids) |
+| `MONAD_HOME` | `~/.monad-browser` | state directory (sockets, pids, vault, watches, flows) |
 | `MONAD_SESSION` | `default` | session name when `--session` is not given |
+| `MONAD_ENCRYPTION_KEY` | `~/.monad-browser/.vault-key` | 32-byte hex/base64 AES-256-GCM key for Auth Vault |
+| `MONAD_ALLOWED_DOMAINS` | – | comma-separated host containment allowlist (empty fails safely) |
+| `MONAD_PROFILE` | – | default Chrome profile name (`Default`, `Work`) or directory |
+| `MONAD_AUTO_CONNECT` | – | set to `1` to auto-attach to a running Chrome |
+| `MONAD_WATCH_NOTIFY_URL` | – | default webhook URL (`ntfy`, Slack, Discord, Telegram, JSON) or `os` |
 | `MONAD_PRE_ACTION_QUIET_MS` | `500` | hydration grace before an action; set `0` on very chatty pages |
 | `MONAD_SNAPSHOT_CACHE_MS` | `0` | reuse a snapshot for this long while the page is unchanged (off) |
 | `MONAD_ACTION_TIMEOUT` | `5000` | default auto-wait budget per action (ms) |
@@ -577,53 +662,45 @@ A page opened and captured with `mb open` + `mb screenshot`:
 
 ## Limitations
 
-- **Selectors search the top document, then frames.** `text=`, `role=` and CSS resolve in the main
-  document first, then in same-process and out-of-process iframes (a top-document match wins an
-  ambiguous one). `@N` refs remain the fastest and most precise target.
+- **Selectors search the top document (piercing open Shadow DOM), then frames.** Closed shadow roots
+  are still opaque to standard DOM queries; `@N` refs remain the fastest and most precise target.
 - **`run` scripts are trusted, not sandboxed.** See the note above.
-- **Snapshot cost scales with page size.** The accessibility tree and layout are rebuilt on every
-  snapshot (Wikipedia ≈ 0.9 s). Prefer `-i` and diff snapshots on large pages.
+- **Full-page snapshot cost scales with page size.** Use `--viewport` (~7 ms, 45× fewer tokens),
+  `--selector`, `--root @N`, `-i`, or `-d` on giant pages.
 - **`screenshot --annotate` is viewport/element only.** Full-page annotation is not supported yet.
 - **`read` HTML fallback is heuristic.** Markdown and `llms.txt` are exact; HTML is stripped with a
   small readability pass. Use `--outline`/`--filter`, or a snapshot, when structure matters.
-- **`diff` covers snapshots and URLs, not pixels.** `diff screenshot` is not implemented.
 - **`set device` ships a small preset table** (Desktop, iPhone 15/SE, Pixel 7, iPad); use
   `set viewport` for anything else.
-- **Watch CSS is a small built-in selector engine, not a full browser.** Tag, id, class, attribute,
-  descendant/child/adjacent/sibling combinators, `:first-child`, `:last-child`, `:nth-child()` and
-  `:not()` are supported; exotic pseudo-classes are not. `--render` uses Chrome when JS matters,
-  and the daemon (or `mb watch run`) must be alive for timers.
-- **Windows** runs on the Node launcher (the Go thin client is built for Linux/macOS); npm 12's
-  default install-script policy is fine because `bin/mb` is a Node script that finds the packaged
-  native binary itself. In PowerShell, quote a ref (`'@12'`) or use the plain number (`12`) — see
-  [PowerShell](#powershell).
+- **Watch HTTP CSS** uses a small built-in selector engine; `--render` runs selectors directly in
+  Chrome's live DOM (full CSS4 + Shadow DOM). The daemon (or `mb watch run`) must stay alive for timers.
 
 ## Development
 
 ```sh
-npm run typecheck      # tsc --noEmit
-npm run build          # tsc -p tsconfig.json  -> dist/
-npm run build:native   # cross-compile the Go client into bin/native/
-npm test               # build + unit & e2e tests (node --test)
-npm run test:matrix    # every command through bash/pwsh/cmd against real Chrome
+npm run typecheck         # tsc --noEmit
+npm run build             # tsc -p tsconfig.json  -> dist/ (+ .d.ts declarations)
+npm run build:native:host # compile the 36 KB C11 thin client with cc/clang
+npm run build:native      # cross-compile all release binaries (C11 host or Go multi-arch)
+npm run pack:platforms    # generate per-platform @monad-browser/<os>-<arch> packages
+npm test                  # build + 102 unit, UI, Watch 2.0, v0.3 & e2e tests
+npm run test:matrix       # every command through bash/pwsh/cmd against real Chrome
 ```
 
-CI runs typecheck, build and unit + e2e tests on Ubuntu, macOS arm64 and macOS x64, plus Windows;
-the Windows job also runs `npm pack` and a global install with `--ignore-scripts`, then
-`mb --version` and `mb doctor`. A separate matrix job runs a 259-step matrix across 60 commands and 45 subcommands
-through bash, pwsh and cmd (cmd on Windows only) on Linux, Windows and macOS against real Chrome.
-The native Go client is vetted and built separately
-([.github/workflows/ci.yml](.github/workflows/ci.yml)). The benchmark harness is in
-[`bench/`](bench/) (`node bench.mjs <tool>`, `node scripts.mjs <tool>`, `node fidelity.mjs`,
-`node report.mjs`).
+CI runs typecheck, build and all 102 unit + e2e + v0.3 tests on Ubuntu, macOS arm64, macOS x64 and
+Windows; compiles both the C11 (`native/mb.c`) and Go (`native/main.go`) thin clients; and runs
+the 259-step cross-shell command matrix ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
 
 ## Status & roadmap
 
-**Alpha.** Done: daemon, CDP core, snapshot (incl. iframes), `run`, auto-wait, diff snapshots with
-revisions/JSON patches, `read`, targeted queries and semantic locators, form/file actions,
-annotated/change-only screenshots, cookies/storage/network, emulation, config/doctor/skills, MCP
-server, condition-gated page/RSS/release watchers, benchmarks. Next: Docker / E2B packaging, a
-Windows native client, pixel screenshot diffs.
+**v0.3.0.** Done: 36 KB C11 native thin client (~2 ms warm calls, full TTY UI parity), event-driven
+CDP pipelining (~5 ms warm click), zero-leak isolated `BrowserContext` engine, Shadow DOM piercing,
+strict form preconditions, scoped snapshots & disambiguation hints, AES-256-GCM Auth Vault +
+`auth capture`, Chrome profile snapshots & `--auto-connect`, Watch 2.0 (3-tier HTTP/ETag → API →
+Chrome render, auth-expiry guard + `--auto-reauth`, visual diff, delta/debounce/cooldown, multi-channel
+hooks), Saved Flows, WebMCP discovery/invoke, zero-dep Live View (`mb live`), `--allowed-domains`
+containment, `mb install`, and programmatic TypeScript SDK. Next: Docker / E2B image templates and
+per-platform npm optional package publishing.
 
 ## License
 

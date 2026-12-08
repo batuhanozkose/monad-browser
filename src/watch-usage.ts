@@ -1,27 +1,47 @@
 // Help text shared by the command table and the local watch command handler.
-export const WATCH_USAGE = "watch add <url|owner/repo> … | watch list | watch check [name|all] | watch remove <name> | watch logs [name] | watch run";
+export const WATCH_USAGE = "watch add <url|owner/repo> … | watch test <url> … | watch list | watch check [name|all] | watch pause|resume|edit|remove <name> | watch logs|history [name] | watch run";
 
 export const WATCH_HELP = `usage: mb watch <command> [options]
 
 commands:
   add <url|owner/repo>   create a watcher and store its baseline
       --kind page|rss|release        default: inferred from the source
-      --extract text|css:<selector>|json:<path>   page only (default: text)
+      --extract <spec>               text | css:<sel> | json:<path> | network:<glob>[:<path>] | js:<expr> | snapshot | visual[:<sel>]
       --condition <expr>             default: changed
       --every <duration>             required; 30s, 5m, 1h, 1d
       --name <name>                  default: derived from source + extraction
-      --render                       render with Chrome (JS-heavy pages)
-      --exec <command>               run only when the condition fires (no shell)
-      --notify                       POST to MONAD_WATCH_NOTIFY_URL / watchNotifyUrl
+      --render                       render in an isolated Chrome context (JS/SPA pages)
+      --wait-for <spec>              wait before extracting: css:<sel> | text:<str> | fn:<js> | <ms>
+      --script <file.js>             run page JS before extracting
+      --auth <vault-name>            use encrypted auth vault session/credentials (mb auth capture|save)
+      --state <file.json>            use saved cookies + storage state file
+      --profile <name|dir>           use a Chrome profile snapshot (e.g. Default)
+      --header <K:V>                 extra HTTP header (supports $ENV_VAR expansion; repeatable via --headers JSON)
+      --auth-check <css:S|text:T>    verify session is still logged in (prevents false alarms on login redirect)
+      --expect-url <glob>            require final URL to match glob (else auth-expired)
+      --auto-reauth                  auto re-login via vault credentials when auth expires
+      --confirm <N>                  require condition to hold for N consecutive checks (anti-flapping)
+      --cooldown <duration>          minimum wait between fires (e.g. 30m)
+      --threshold <0..1>             pixel diff threshold for visual: extraction (default 0.02)
+      --exec <command>               run on fire (no shell; gets MB_WATCH_* env vars + JSON on stdin)
+      --notify [url|os]              POST to MONAD_WATCH_NOTIFY_URL, a custom webhook URL, or native OS notification
+      --notify-format <fmt>          auto | ntfy | slack | discord | telegram | json | os
       --json                         machine-readable result
-  list [--json]          show watchers, next check and last error
+  test <url|owner/repo>  dry-run a watch configuration without saving it
+  list [--json]          show watchers, status, tier, next check and last error
   check [name|all]       check now; prints only fired watchers
+  pause <name>           disable scheduled checks for a watcher
+  resume <name>          re-enable scheduled checks for a watcher
+  edit <name> [flags]    update interval, condition, extract, auth, hooks, etc.
   remove <name>          delete a watcher and its logs
-  logs [name]            recent fired/error/baseline events
+  logs [name]            recent fired/error/auth-expired/baseline events
+  history <name>         recent extracted value timeline (trend)
   run [--json]           foreground loop for CI/systemd (Ctrl-C to stop)
 
 conditions:
-  changed | contains "x" | not-contains "x" | matches /re/ | > 10 | >= 10 | < 5 | <= 5 | == 0 | != 0
+  changed | contains "x" | not-contains "x" | matches /re/
+  > 10 | >= 10 | < 5 | <= 5 | == 0 | != 0
+  increased | decreased | delta > 10 | delta < -5 | delta > 10% | delta < -15% | present | missing
 
-state: ~/.monad-browser/watches.json (MONAD_HOME overrides). The daemon timer keeps running
-between CLI calls; mb watch run is the foreground alternative. Plain text when piped; --json is stable.`;
+state: ~/.monad-browser/watches.json (MONAD_HOME overrides). Value history and logs live in
+watch-logs/*.jsonl. Plain text when piped; --json is stable.`;

@@ -3,9 +3,12 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import vm from "node:vm";
+import { loginWithVault } from "./auth.js";
 import type { Browser } from "./browser.js";
 import { matchGlob } from "./diff.js";
+import { runSavedFlow } from "./flow.js";
 import { htmlToText, readUrl } from "./read.js";
+import { discoverWebMcp, invokeWebMcp } from "./webmcp.js";
 
 export async function runScript(browser: Browser, code: string, cwd: string, timeoutMs = 120_000, signal?: AbortSignal): Promise<string> {
   const out: string[] = [];
@@ -28,18 +31,29 @@ export async function runScript(browser: Browser, code: string, cwd: string, tim
   const api = {
     goto: track("goto", async (url: string) => browser.goto(url)),
     open: track("open", async (url: string) => browser.goto(url)),
-    click: track("click", async (t: string, o: { button?: "left" | "right" | "middle"; count?: number; timeout?: number } = {}) =>
-      browser.click(t, { button: o.button, count: o.count, timeoutMs: o.timeout })),
+    click: track("click", async (t: string, o: { button?: "left" | "right" | "middle"; count?: number; timeout?: number; modifiers?: string[] } = {}) =>
+      browser.click(t, { button: o.button, count: o.count, timeoutMs: o.timeout, modifiers: o.modifiers })),
     dblclick: track("dblclick", async (t: string) => browser.click(t, { count: 2 })),
     fill: track("fill", async (t: string, text: string) => browser.fill(t, String(text))),
     type: track("type", async (text: string, into?: string) => browser.type(String(text), into)),
+    paste: track("paste", async (text: string) => browser.keyboardPaste(String(text))),
     press: track("press", async (key: string) => browser.press(key)),
     select: track("select", async (t: string, ...values: string[]) => browser.select(t, values.flat())),
     hover: track("hover", async (t: string) => browser.hover(t)),
     scroll: track("scroll", async (dir = "down", px = 600, on?: string) => browser.scroll(dir, px, on)),
     text: track("text", async (t?: string, max = 4000) => browser.text(t, max)),
     js: track("js", async (expr: string) => browser.evaluate(expr)),
-    snapshot: track("snapshot", async (o: { interactive?: boolean; maxLines?: number; diff?: boolean; full?: boolean; json?: boolean } = {}) => browser.snapshot(o)),
+    fetch: track("fetch", async (url: string, o: { method?: string; headers?: Record<string, string>; body?: string; timeout?: number; saveAs?: string } = {}) =>
+      browser.pageFetch(url, { method: o.method, headers: o.headers, body: o.body, timeoutMs: o.timeout, saveAs: o.saveAs ? resolvePath(cwd, o.saveAs) : undefined })),
+    snapshot: track("snapshot", async (o: { interactive?: boolean; maxLines?: number; diff?: boolean; full?: boolean; json?: boolean; viewportOnly?: boolean; selector?: string; rootRef?: string } = {}) => browser.snapshot(o)),
+    receipt: () => browser.lastReceipt,
+    chooseFiles: track("chooseFiles", async (trigger: string, files: string[], timeout = 10_000) =>
+      browser.chooseFiles(trigger, files.map((f) => resolvePath(cwd, f)), timeout)),
+    tabKeep: track("tabKeep", async (mode: "live" | "throttled" | "frozen", idx?: number) => browser.tabKeep(mode, idx)),
+    authLogin: track("authLogin", async (name: string, o: { noNavigate?: boolean; forceCredentials?: boolean } = {}) => loginWithVault(browser, name, o)),
+    webmcpList: track("webmcpList", async () => discoverWebMcp(browser)),
+    webmcpInvoke: track("webmcpInvoke", async (name: string, args: Record<string, unknown> = {}) => invokeWebMcp(browser, name, args)),
+    flowRun: track("flowRun", async (name: string, params: Record<string, string> = {}) => (await runSavedFlow({ name, params, browser })).data),
     exists: track("exists", async (t: string) => { try { await browser.resolve(t); return true; } catch { return false; } }),
     get: track("get", async (what: string, target?: string, arg?: string) => {
       switch (what) {

@@ -3,34 +3,71 @@
 
 type Op = { t: "=" | "+" | "-"; line: string; a: number };
 
-/** Myers O(ND) diff over lines. */
-export function diffLines(a: string[], b: string[]): Op[] {
-  const n = a.length, m = b.length, max = n + m;
-  const v = new Int32Array(2 * max + 2);
+/** Myers O(ND) diff over lines, with prefix/suffix trimming and optional edit-distance cap. */
+export function diffLines(a: string[], b: string[]): Op[];
+export function diffLines(a: string[], b: string[], maxD: number): Op[] | null;
+export function diffLines(a: string[], b: string[], maxD?: number): Op[] | null {
+  const minLen = Math.min(a.length, b.length);
+  let prefix = 0;
+  while (prefix < minLen && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < minLen - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+
+  const n = a.length - prefix - suffix;
+  const m = b.length - prefix - suffix;
+  const ops: Op[] = [];
+  for (let i = 0; i < prefix; i++) ops.push({ t: "=", line: a[i], a: i });
+
+  if (n === 0 && m === 0) {
+    for (let i = a.length - suffix; i < a.length; i++) ops.push({ t: "=", line: a[i], a: i });
+    return ops;
+  }
+  if (n === 0) {
+    if (maxD !== undefined && m > maxD) return null;
+    for (let j = 0; j < m; j++) ops.push({ t: "+", line: b[prefix + j], a: prefix });
+    for (let i = a.length - suffix; i < a.length; i++) ops.push({ t: "=", line: a[i], a: i });
+    return ops;
+  }
+  if (m === 0) {
+    if (maxD !== undefined && n > maxD) return null;
+    for (let i = 0; i < n; i++) ops.push({ t: "-", line: a[prefix + i], a: prefix + i });
+    for (let i = a.length - suffix; i < a.length; i++) ops.push({ t: "=", line: a[i], a: i });
+    return ops;
+  }
+
+  const max = n + m;
+  const limit = maxD !== undefined ? Math.min(max, maxD) : max;
+  const offset = limit + 1;
+  const v = new Int32Array(2 * offset + 2);
   const trace: Int32Array[] = [];
-  outer: for (let d = 0; d <= max; d++) {
-    trace.push(v.slice());
+  let found = false;
+  outer: for (let d = 0; d <= limit; d++) {
+    trace.push(v.slice(offset - d, offset + d + 1));
     for (let k = -d; k <= d; k += 2) {
-      let x = k === -d || (k !== d && v[max + k - 1] < v[max + k + 1]) ? v[max + k + 1] : v[max + k - 1] + 1;
+      let x = k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1]) ? v[offset + k + 1] : v[offset + k - 1] + 1;
       let y = x - k;
-      while (x < n && y < m && a[x] === b[y]) { x++; y++; }
-      v[max + k] = x;
-      if (x >= n && y >= m) break outer;
+      while (x < n && y < m && a[prefix + x] === b[prefix + y]) { x++; y++; }
+      v[offset + k] = x;
+      if (x >= n && y >= m) { found = true; break outer; }
     }
   }
-  const ops: Op[] = [];
+  if (!found) return null;
+
+  const mid: Op[] = [];
   let x = n, y = m;
   for (let d = trace.length - 1; d >= 0 && (x > 0 || y > 0); d--) {
     const vv = trace[d], k = x - y;
-    const prevK = k === -d || (k !== d && vv[max + k - 1] < vv[max + k + 1]) ? k + 1 : k - 1;
-    const px = vv[max + prevK], py = px - prevK;
-    while (x > px && y > py) { x--; y--; ops.push({ t: "=", line: a[x], a: x }); }
+    const prevK = k === -d || (k !== d && vv[d + k - 1] < vv[d + k + 1]) ? k + 1 : k - 1;
+    const px = vv[d + prevK], py = px - prevK;
+    while (x > px && y > py) { x--; y--; mid.push({ t: "=", line: a[prefix + x], a: prefix + x }); }
     if (d === 0) break;
-    if (x === px) { y--; ops.push({ t: "+", line: b[y], a: x }); }
-    else { x--; ops.push({ t: "-", line: a[x], a: x }); }
+    if (x === px) { y--; mid.push({ t: "+", line: b[prefix + y], a: prefix + x }); }
+    else { x--; mid.push({ t: "-", line: a[prefix + x], a: prefix + x }); }
   }
-  while (x > 0 && y > 0) { x--; y--; ops.push({ t: "=", line: a[x], a: x }); }
-  return ops.reverse();
+  while (x > 0 && y > 0) { x--; y--; mid.push({ t: "=", line: a[prefix + x], a: prefix + x }); }
+  for (let i = mid.length - 1; i >= 0; i--) ops.push(mid[i]);
+  for (let i = a.length - suffix; i < a.length; i++) ops.push({ t: "=", line: a[i], a: i });
+  return ops;
 }
 
 const indent = (s: string) => s.length - s.trimStart().length;
@@ -85,8 +122,9 @@ export function matchGlob(value: string, pattern: string): boolean {
 }
 
 /** Render a compact diff: changed lines with +/-, each hunk preceded by its nearest unchanged ancestor line. */
-export function renderDiff(prev: string[], next: string[]): { text: string; added: number; removed: number; same: number } {
-  const ops = diffLines(prev, next);
+export function renderDiff(prev: string[], next: string[], opts: { maxD?: number } = {}): { text: string; added: number; removed: number; same: number; aborted?: boolean } {
+  const ops = opts.maxD !== undefined ? diffLines(prev, next, opts.maxD) : diffLines(prev, next);
+  if (!ops) return { text: "", added: next.length, removed: prev.length, same: 0, aborted: true };
   let added = 0, removed = 0, same = 0;
   const out: string[] = [];
   let lastShownCtx = -1;

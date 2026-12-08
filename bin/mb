@@ -1,21 +1,30 @@
 #!/usr/bin/env node
-// Fallback launcher. On Linux/macOS `npm install` normally replaces this file with the native
-// thin client (scripts/postinstall.mjs). When it does not — Windows, --ignore-scripts, or an
-// architecture without a build — run the packaged native binary if there is one, else Node.
-// Node resolves a global symlink (prefix/bin/mb -> .../monad-browser/bin/mb) before this runs;
-// realpath keeps the paths correct under --preserve-symlinks-main too.
+// Fallback launcher. Checks per-platform optional package (@monad-browser/<os>-<arch>) first,
+// then packaged bin/native/, then falls back cleanly to Node (dist/cli.js).
 import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = dirname(dirname(realpathSync(fileURLToPath(import.meta.url))));
-const { nativeBinaryPath } = await import(pathToFileURL(join(root, "scripts", "native-name.mjs")).href);
-const native = nativeBinaryPath(root, process.platform, process.arch);
+const { nativeBinaryName, nativeBinaryPath } = await import(pathToFileURL(join(root, "scripts", "native-name.mjs")).href);
 
+function resolveOptionalNative() {
+  const binName = nativeBinaryName(process.platform, process.arch);
+  if (!binName) return undefined;
+  try {
+    const req = createRequire(import.meta.url);
+    const pkgPath = req.resolve(`@monad-browser/${process.platform}-${process.arch}/package.json`);
+    const candidate = join(dirname(pkgPath), "bin", binName);
+    if (existsSync(candidate)) return candidate;
+  } catch { /* optional platform package not installed */ }
+  return nativeBinaryPath(root, process.platform, process.arch);
+}
+
+const native = resolveOptionalNative();
 if (native && existsSync(native)) {
   const r = spawnSync(native, process.argv.slice(2), { stdio: "inherit" });
-  // A stale or incompatible binary must not break the CLI: fall through to Node instead.
   if (!r.error) process.exit(r.status ?? 1);
 }
 

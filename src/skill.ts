@@ -46,41 +46,48 @@ mb run '
   return await snapshot({ diff: true });
 '
 \`\`\`
-API inside \`run\`: goto click fill type press select hover scroll text js snapshot exists get is find
-check uncheck focus scrollIntoView upload pdf read drag download cookies storage networkRequests
-wait(ms|target) waitForText waitForUrl waitForFn waitForIdle screenshot back reload cdp tabs url title log sleep.
+API inside \`run\`: goto click fill type paste press select hover scroll text js fetch snapshot receipt exists get is find
+check uncheck focus scrollIntoView upload chooseFiles pdf read drag download cookies storage networkRequests
+tabKeep authLogin webmcpList webmcpInvoke flowRun wait(ms|target) waitForText waitForUrl waitForFn waitForIdle
+screenshot back reload cdp tabs url title log sleep.
 Only log()/return output comes back.
 
-## Targets
-\`@N\` (from the latest snapshot; refs stay stable and self-heal after re-renders), \`text=Label\`,
+## Targets & Scoped Snapshots
+\`@N\` (from the latest snapshot; refs stay stable, self-heal safely within the same document, and show disambiguation hints when unnamed or duplicated), \`text=Label\`,
 \`text~=Substring\`, \`role=button:Name\`, \`label=Email\`, \`placeholder=Search\`, \`alt=Logo\`,
-\`title=Tooltip\`, \`testid=submit\`, \`nth=0:.item\`, or a CSS selector. Actions auto-wait until the
-element is visible, stable, enabled and not covered; if something covers it (cookie banner, modal),
-the error names the cover — close it first.
+\`title=Tooltip\`, \`testid=submit\`, \`nth=0:.item\`, or CSS (pierces open Shadow DOM). Actions auto-wait until the
+element is visible, stable, enabled and not covered; form commands check preconditions with structured error codes.
+
+## Auth Vault, Profiles, Flows, WebMCP & Live View
+- Encrypted Auth Vault: \`mb auth capture <name> <url>\` (human-in-the-loop SSO/2FA/CAPTCHA capture),
+  \`echo "$PASS" | mb auth save <name> --url <url> --username <user> --password-stdin\`,
+  \`mb auth login <name>\`, \`mb auth save-session <name>\`, \`mb auth list|show|delete\`.
+- Chrome profile reuse: \`mb profiles\` then \`mb --profile Default open <url>\` (safe temp snapshot, skips caches).
+- Attach to running Chrome: \`mb --auto-connect open <url>\` (user tabs are protected unless \`--force\`).
+- Domain containment: \`mb --allowed-domains example.com,api.example.com open ...\`.
+- Saved Flows (tiered HTTP -> page fetch -> UI replay): \`mb flow record start\`, \`mb flow save <name> --param k=v\`, \`mb flow run <name> --param k=v --where ... --fields ... --limit N\`.
+- WebMCP tools: \`mb webmcp list\`, \`mb webmcp invoke <tool> '{...}'\`.
+- Live viewer / remote handoff: \`mb live start --port 4848\`, \`mb live stop\`.
+- Scoped snapshots: \`mb snapshot --viewport\`, \`mb snapshot --selector <css>\`, \`mb snapshot --root @N\`.
 
 ## Other commands
-- \`mb snapshot -i\` interactive only; \`-d\` only changes; \`--full\` resets the diff baseline; \`--json\` returns a compact patch.
+- \`mb snapshot -i\` interactive only; \`-d\` only changes; \`--full\` resets baseline; \`--viewport\` visible screen only; \`--json\` compact patch.
 - \`mb diff snapshot\` compares with the last snapshot; \`mb diff url <a> <b>\` compares two pages.
-- \`mb screenshot out.png [--full] [--annotate] [--if-changed]\`; \`mb pdf out.pdf\`.
-- \`mb text [target]\` readable text; \`mb eval '<js>'\` page JS; \`mb wait --url|--fn|--text|--state hidden\`.
-- \`mb upload @3 file.pdf\`, \`mb download @4 ./dl\`, \`mb drag @1 @2\`, \`mb focus @3\`, \`mb scrollintoview @3\`.
-- \`mb cookies\`, \`mb storage local\`, \`mb network requests\`, \`mb network route '**/api' --abort\`.
+- \`mb screenshot out.png [--full] [--annotate] [--if-changed] [--threshold 0.02]\`; \`mb pdf out.pdf\`.
+- \`mb text [target]\` readable text; \`mb read <url> [--auth NAME]\`; \`mb eval '<js>'\`; \`mb wait --url|--fn|--text|--state hidden\`.
+- \`mb upload @3 file.pdf\`, \`mb choose-files 'button.up' file.pdf\`, \`mb download @4 ./dl\`, \`mb drag @1 @2\`, \`mb keyboard paste 'txt'\`.
+- \`mb tab keep live|throttled|frozen [index]\`; \`mb cookies\`, \`mb storage local\`, \`mb network requests\`, \`mb network route '**/api' --body '{}' --allow-origin '*'\`.
 - \`mb set viewport 390 844\`, \`mb set device "iPhone 15"\`, \`mb set media dark\`, \`mb set offline on\`.
 - \`mb dialog status|accept|dismiss\` after launching with \`--no-auto-dialog\`.
-- Logins: \`mb state save auth.json\` once, then \`mb state load auth.json\` in a fresh session.
-- Parallel browsers: \`mb --session work open …\`; \`mb sessions\`; \`mb stop --all\`.
-- Attach to an existing Chrome: \`mb --cdp 9222 open …\`. Visible window: \`mb --headful open …\`.
+- \`mb install\` downloads Chrome for Testing if no local browser is found.
 
-## Watch pages, feeds and releases
-- \`mb watch add <url|owner/repo> --kind page|rss|release --extract text|css:<selector>|json:<path> --condition <expr> --every 5m [--name N]\`
-- Conditions: \`changed\`, \`contains "x"\`, \`not-contains "x"\`, \`matches /re/\`, \`> 10\`, \`< 5\`, \`== 0\`.
-  The first check stores a baseline; a condition fires on the transition into it, not every interval.
-- \`mb watch list\`, \`mb watch check [name|all]\`, \`mb watch logs [name]\`, \`mb watch remove <name>\`.
-- The timer lives in the daemon between CLI calls; \`mb watch run\` is the foreground/CI alternative.
-  \`--render\` uses Chrome for JS-heavy pages; the default fetch path is Chrome-less.
-- Text output appears only when something fires. Add \`--json\` for the stable machine contract.
-- \`--exec '<cmd>'\` runs only on a fire and never through a shell; \`--notify\` POSTs to
-  \`MONAD_WATCH_NOTIFY_URL\` (or \`watchNotifyUrl\` in config).
+## Watch 2.0 (Authenticated Dashboards, APIs, Visual Diff, Feeds & Releases)
+- \`mb watch add <url|owner/repo> --extract text|css:<sel>|json:<path>|network:<glob>[:<path>]|js:<expr>|snapshot|visual[:<sel>] --condition <expr> --every 5m [--auth <vault>] [--render] [--wait-for css:S|text:T|fn:JS] [--auth-check css:S] [--auto-reauth] [--confirm N] [--cooldown 30m]\`
+- \`mb watch test <url> ...\` dry-runs without saving; \`mb watch pause|resume|edit|remove <name>\`; \`mb watch history <name>\`.
+- Conditions: \`changed\`, \`contains "x"\`, \`not-contains "x"\`, \`matches /re/\`, \`> 10\`, \`< 5\`, \`== 0\`, \`increased\`, \`decreased\`, \`delta > 10%\`, \`present\`, \`missing\`.
+- Tiered execution: HTTP + ETag/304 -> authenticated API HTTP -> isolated Chrome BrowserContext render (zero tab/cookie leaks).
+- Auth-expiry guard detects 401/403 or login redirects without false alarms; auto-reauthenticates with \`--auto-reauth\`.
+- \`--exec '<cmd>'\` gets \`MB_WATCH_NAME/SOURCE/PREV/NEXT/DIFF/AT\` env vars + JSON on stdin; \`--notify [url|os]\` supports ntfy, Slack, Discord, Telegram, JSON & native OS notifications.
 
 ## Windows and PowerShell
 \`mb\` runs on Node there (the Go thin client is Linux/macOS only). PowerShell parses arguments

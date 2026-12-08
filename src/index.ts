@@ -1,0 +1,24 @@
+// Programmatic SDK entrypoint for `monad-browser`.
+export { Browser, sleep, isHostAllowed, type BrowserOptions, type SavedState, type SavedOriginStorage, type NetRequest, type Route, type ActionReceipt, type IsolatedRenderOptions, type IsolatedRenderResult } from "./browser.js";
+export { CDP, CDPError } from "./cdp.js";
+export { ActionError, type ActionErrorCode } from "./errors.js";
+export { takeSnapshot, newRefTable, type SnapshotOptions, type RefTable, type El } from "./snapshot.js";
+export { diffLines, renderDiff, treeChange, applyTreeChange, matchGlob, type TreeChange } from "./diff.js";
+export { findChrome, chromeCandidates, launchChrome, resolveCdpEndpoint } from "./chrome.js";
+export { installBrowser, findInstalledBrowser } from "./install.js";
+export { readUrl, htmlToText, filterSections, outlineMarkdown, type ReadOptions } from "./read.js";
+export {
+  saveAuthCredentials, saveAuthSession, captureAuthSession, loginWithVault,
+  listAuthProfiles, deleteAuthProfile, getVaultEntry, cookieHeaderForUrl,
+  type VaultMetadata, type VaultPayload,
+} from "./auth.js";
+export { discoverChromeProfiles, snapshotChromeProfile, resolveProfileOption, discoverAutoConnectCdp, type DiscoveredProfile } from "./profiles.js";
+export {
+  addWatch, testWatch, checkWatch, checkWatches, pauseWatch, resumeWatch, editWatch, removeWatch,
+  readLogs, readWatchHistory, startWatchScheduler, runWatchForeground,
+  type Watch, type CheckOutcome, type AddWatchOptions,
+} from "./watch.js";
+export { FlowRecorder, saveRecordedFlow, loadFlow, listFlows, deleteFlow, runSavedFlow, type SavedFlow } from "./flow.js";
+export { discoverWebMcp, invokeWebMcp, formatWebMcpList, type WebMcpTool } from "./webmcp.js";
+export { startLiveView, type LiveServerHandle } from "./live.js";
+export { VERSION } from "./version.js";

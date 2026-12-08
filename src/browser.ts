@@ -1,12 +1,13 @@
 // Browser session: one CDP connection, a current tab, refs, and the action primitives.
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CDP } from "./cdp.js";
 import { launchChrome, resolveCdpEndpoint, cleanupProfile, killChrome, type LaunchedChrome } from "./chrome.js";
 import { renderDiff, treeChange, matchGlob, type TreeChange } from "./diff.js";
+import { ActionError } from "./errors.js";
 import { takeSnapshot, newRefTable, elKey, DEFAULT_MAX_LINES, type El, type RefTable, type SnapshotOptions } from "./snapshot.js";
-import { KEYS, modifierBit } from "./keys.js";
+import { modifierBit, modifierKeyName, resolveKey } from "./keys.js";
 import { VERSION } from "./version.js";
 
 /**
@@ -31,6 +32,9 @@ const isExpression = (code: string) => parsesAs(code, (s) => `(${s}\n)`);
 /** An expression using top-level `await`, which only parses inside an async function. */
 const isAsyncExpression = (code: string) => parsesAs(code, (s) => `(async () => (${s}\n))`);
 
+export type SavedOriginStorage = { origin: string; local?: Record<string, string>; session?: Record<string, string> };
+export type SavedState = { version: number; savedAt: string; cookies: any[]; origins: SavedOriginStorage[] };
+
 export type BrowserOptions = {
   cdpEndpoint?: string; executable?: string; userDataDir?: string; headful?: boolean;
   block?: string[]; // resource types to block: image, font, media, stylesheet
@@ -44,6 +48,9 @@ export type BrowserOptions = {
   viewport?: { width: number; height: number; scale?: number };
   autoDialog?: boolean; // accept alert/confirm/prompt automatically (default true)
   extraArgs?: string[];
+  allowedDomains?: string[]; // domain containment allowlist
+  ephemeralProfileDir?: string; // temp snapshot of a Chrome profile to delete on close
+  captureFlow?: boolean;
 };
 
 /** A searchable document: a session, plus a frameId for same-process child frames, plus its <iframe> owner chain. */
@@ -53,6 +60,7 @@ type DocRef = { sid: string; frameId?: string; owner?: El };
 export type NetRequest = {
   id: string; url: string; method: string; type: string; ts: number;
   status?: number; mime?: string; size?: number; failed?: string;
+  postData?: string;
   requestHeaders?: Record<string, string>;
   responseHeaders?: Record<string, string>;
 };
@@ -60,21 +68,33 @@ export type NetRequest = {
 /** A Fetch-domain route: abort or fulfill matching requests. */
 export type Route = {
   pattern: string; abort?: boolean; body?: string; status?: number;
-  contentType?: string; resourceTypes?: string[];
+  contentType?: string; resourceTypes?: string[]; allowOrigin?: string;
+};
+
+export type ActionReceipt = {
+  popups: { index: number; url: string; title: string }[];
+  dialogs: string[];
+  navigated: boolean;
+  warning?: string;
 };
 
 type Tab = {
   targetId: string; sessionId: string; refs: RefTable; inflight: Map<string, number>; lastNet: number; url: string; title: string;
-  mainFrame?: string; navAt: number; loadAt: number; fullLoadAt: number;
+  mainFrame?: string; navAt: number; loadAt: number; fullLoadAt: number; docEpoch: number;
   oopifs: Map<string, string>; // out-of-process iframe frameId → its CDP session
   last?: { key: string; lines: string[]; rev: number };
   rev: number; // snapshot revision for this tab
   lastShotHash?: string;
+  lastShotDataUrl?: string;
   requests: Map<string, NetRequest>;
   routes: Route[];
-  fetchEnabled: boolean; // Fetch domain is enabled only while block types or routes exist
-  storageScripts: string[]; // Page.addScriptToEvaluateOnNewDocument ids from state load, so a reload can replace them
-  cache?: { at: number; version: string; sig: string; text: string }; // last snapshot + the page version it was taken at
+  fetchEnabled: boolean; // Fetch domain is enabled only while block types, routes, or domain allowlist exist
+  cache?: { at: number; version: string; sig: string; text: string };
+  unsubs: (() => void)[];
+  waiters: Set<() => void>;
+  userOwned?: boolean;
+  lifecycleState: "live" | "throttled" | "frozen";
+  viewport: { width: number; height: number };
 };
 
 const RESOURCE_TYPES: Record<string, string> = { image: "Image", font: "Font", media: "Media", stylesheet: "Stylesheet", css: "Stylesheet" };
@@ -107,31 +127,190 @@ const stripLiterals = (s: string) => s
   .replace(/\/\*[\s\S]*?\*\//g, " ")
   .replace(/\/\/[^\n]*/g, " ");
 
+/** Helper JS snippet injected inside evaluate calls to pierce open Shadow DOM when standard query misses. */
+const DEEP_SHADOW_HELPER = `
+  function __mbDeepAll(root, sel) {
+    const out = [];
+    const seen = new Set();
+    const visit = (r) => {
+      try {
+        for (const el of r.querySelectorAll(sel)) {
+          if (!seen.has(el)) { seen.add(el); out.push(el); }
+        }
+      } catch {}
+      const all = r.querySelectorAll ? r.querySelectorAll('*') : [];
+      for (const el of all) {
+        if (el.shadowRoot) visit(el.shadowRoot);
+      }
+    };
+    visit(root);
+    return out;
+  }
+  function __mbDeepOne(root, sel) {
+    try { const direct = root.querySelector(sel); if (direct) return direct; } catch {}
+    const stack = [root];
+    while (stack.length) {
+      const r = stack.pop();
+      const all = r.querySelectorAll ? r.querySelectorAll('*') : [];
+      for (const el of all) {
+        if (el.shadowRoot) {
+          try { const hit = el.shadowRoot.querySelector(sel); if (hit) return hit; } catch {}
+          stack.push(el.shadowRoot);
+        }
+      }
+    }
+    return null;
+  }
+`;
+
+export function normalizeHost(host: string): string {
+  return host.trim().toLowerCase().replace(/\.$/, "");
+}
+
+export function isHostAllowed(url: string, allowedDomains?: string[]): boolean {
+  if (!allowedDomains) return true;
+  if (/^(about:|data:|blob:|javascript:)/i.test(url)) return true;
+  let u: URL;
+  try { u = new URL(url); } catch { return false; }
+  if (u.protocol === "file:") return allowedDomains.includes("file") || allowedDomains.includes("*");
+  const host = normalizeHost(u.hostname);
+  for (const raw of allowedDomains) {
+    const rule = normalizeHost(raw);
+    if (!rule) continue;
+    if (rule === "*") return true;
+    if (rule.startsWith("*.")) {
+      const base = rule.slice(2);
+      if (host === base || host.endsWith("." + base)) return true;
+    } else if (host === rule || host.endsWith("." + rule)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export type IsolatedRenderOptions = {
+  url: string;
+  cookies?: any[];
+  origins?: SavedOriginStorage[];
+  headers?: Record<string, string>;
+  waitFor?: string; // css:..., text:..., fn:..., or numeric ms
+  timeoutMs?: number;
+  extractMode?: "html" | "text" | "css" | "json" | "js" | "snapshot" | "network" | "visual";
+  selector?: string;
+  jsonPath?: string;
+  networkPattern?: string;
+  script?: string;
+  authCheck?: { selector?: string; text?: string; urlPattern?: string; loginUrlPattern?: string };
+};
+
+export type IsolatedRenderResult = {
+  ok: boolean;
+  authExpired?: boolean;
+  authReason?: string;
+  finalUrl: string;
+  status?: number;
+  html?: string;
+  value?: string;
+  networkUrl?: string;
+  networkMethod?: string;
+  networkBody?: string;
+  screenshotBase64?: string;
+  freshCookies?: any[];
+  freshOrigins?: SavedOriginStorage[];
+};
+
 export class Browser {
   cdp!: CDP;
   private chrome?: LaunchedChrome;
   private tabs = new Map<string, Tab>();
   current?: Tab;
   private blockTypes: string[] = [];
+  private allowedDomains?: string[];
   private dialogs: string[] = [];
   pendingDialog?: { type: string; message: string; defaultPrompt?: string; sessionId: string };
   private mouseAt = { x: 0, y: 0 };
+  private heldModifiers = 0;
   private traceActive = false;
+  private externalCdp = false;
+  /** Origin storage waiting to be applied once when each origin is visited (never overwrites on reload). */
+  private pendingOriginStorage = new Map<string, { local: Record<string, string>; session: Record<string, string> }>();
   /** Path given to `network har start`, reused by `network har stop` when it has none. */
   harPath?: string;
   console: string[] = [];
   actionTimeout = Number(process.env.MONAD_ACTION_TIMEOUT ?? 5000);
+  lastReceipt: ActionReceipt = { popups: [], dialogs: [], navigated: false };
+  private activePopups: Tab[] = [];
+  /** Optional flow capture listener attached by `src/flow.ts`. */
+  flowCaptureListener?: (ev: { tabId: string; sessionId: string; request: NetRequest }) => void;
 
-  constructor(private opts: BrowserOptions = {}) {}
+  constructor(private opts: BrowserOptions = {}) {
+    if (opts.allowedDomains !== undefined) {
+      const cleaned = opts.allowedDomains.map((s) => s.trim()).filter(Boolean);
+      if (!cleaned.length) throw new Error("--allowed-domains cannot be empty; omit it to run without domain containment");
+      this.allowedDomains = cleaned;
+    } else if (process.env.MONAD_ALLOWED_DOMAINS !== undefined) {
+      const cleaned = process.env.MONAD_ALLOWED_DOMAINS.split(",").map((s) => s.trim()).filter(Boolean);
+      if (!cleaned.length) throw new Error("MONAD_ALLOWED_DOMAINS is set but empty; unset it to run without domain containment");
+      this.allowedDomains = cleaned;
+    }
+  }
 
   get defaultDownloadPath() { return this.opts.downloadPath; }
+  get allowedDomainsList() { return this.allowedDomains; }
   cdpUrl() { return this.chrome?.wsUrl ?? this.opts.cdpEndpoint ?? ""; }
   lastSnapshotMeta() { const last = this.tab().last; return last ? { lines: last.lines, key: last.key, rev: last.rev } : undefined; }
+  currentTabSessionId() { return this.tab().sessionId; }
+  currentTabId() { return this.tab().targetId; }
+
+  private assertUrlAllowed(url: string) {
+    if (!isHostAllowed(url, this.allowedDomains)) {
+      throw new ActionError("domain_blocked", `navigation blocked by --allowed-domains: ${url}`);
+    }
+  }
+
+  private notifyTab(tab: Tab) {
+    if (!tab.waiters.size) return;
+    for (const fn of [...tab.waiters]) fn();
+  }
+
+  private waitTab(tab: Tab, predicate: () => boolean, timeoutMs: number): Promise<boolean> {
+    if (predicate()) return Promise.resolve(true);
+    if (timeoutMs <= 0) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      let done = false;
+      const finish = (ok: boolean) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        tab.waiters.delete(check);
+        resolve(ok);
+      };
+      const check = () => { if (predicate()) finish(true); };
+      tab.waiters.add(check);
+      const timer = setTimeout(() => finish(predicate()), timeoutMs);
+    });
+  }
+
+  private cleanupTab(tab: Tab) {
+    for (const off of tab.unsubs) { try { off(); } catch { /* ignore */ } }
+    tab.unsubs.length = 0;
+    this.notifyTab(tab);
+    tab.waiters.clear();
+    this.cdp?.rejectSession(tab.sessionId);
+    for (const oopSid of tab.oopifs.values()) this.cdp?.rejectSession(oopSid);
+    tab.oopifs.clear();
+    tab.requests.clear();
+    tab.refs = newRefTable();
+    tab.last = undefined;
+    tab.cache = undefined;
+  }
 
   async start() {
     let ws: string;
-    if (this.opts.cdpEndpoint) ws = await resolveCdpEndpoint(this.opts.cdpEndpoint);
-    else {
+    if (this.opts.cdpEndpoint) {
+      this.externalCdp = true;
+      ws = await resolveCdpEndpoint(this.opts.cdpEndpoint);
+    } else {
       this.chrome = await launchChrome({
         executable: this.opts.executable, userDataDir: this.opts.userDataDir, headful: this.opts.headful,
         proxy: this.opts.proxy, extraArgs: this.opts.extraArgs,
@@ -144,7 +323,11 @@ export class Browser {
       await this.cdp.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: this.opts.downloadPath, eventsEnabled: true }).catch(() => {});
     await this.cdp.send("Target.setDiscoverTargets", { discover: true });
     this.cdp.on("Target.targetDestroyed", ({ targetId }) => {
-      this.tabs.delete(targetId);
+      const dead = this.tabs.get(targetId);
+      if (dead) {
+        this.cleanupTab(dead);
+        this.tabs.delete(targetId);
+      }
       if (this.current?.targetId === targetId) this.current = [...this.tabs.values()].at(-1);
     });
     this.cdp.on("Target.targetInfoChanged", ({ targetInfo }) => {
@@ -154,20 +337,34 @@ export class Browser {
     // Popups / new tabs opened by the page become current automatically.
     this.cdp.on("Target.targetCreated", async ({ targetInfo }) => {
       if (targetInfo.type === "page" && targetInfo.openerId && !this.tabs.has(targetInfo.targetId)) {
-        try { this.current = await this.attach(targetInfo.targetId); } catch { /* raced with close */ }
+        try {
+          const popup = await this.attach(targetInfo.targetId);
+          this.activePopups.push(popup);
+          this.current = popup;
+        } catch { /* raced with close */ }
       }
     });
     const { targetInfos } = await this.cdp.send("Target.getTargets");
-    const page = targetInfos.find((t: any) => t.type === "page" && !t.url.startsWith("devtools://"));
-    this.current = page ? await this.attach(page.targetId) : await this.newTab();
+    const pages = targetInfos.filter((t: any) => t.type === "page" && !t.url.startsWith("devtools://"));
+    if (this.externalCdp && pages.length) {
+      const tab = await this.attach(pages[0].targetId, true);
+      this.current = tab;
+    } else {
+      const page = pages[0];
+      this.current = page ? await this.attach(page.targetId) : await this.newTab();
+    }
   }
 
   setBlock(types: string[]) {
     this.blockTypes = types.map((t) => RESOURCE_TYPES[t.toLowerCase()] ?? t).filter(Boolean);
+    for (const tab of this.tabs.values()) void this.refreshFetch(tab);
   }
 
-  /** Fetch domain only when needed: resource blocking and/or a network route. Otherwise requests never pause. */
+  /** Fetch domain only when needed: resource blocking, network routes, or domain containment. */
   private fetchPatterns(tab: Tab) {
+    if (this.allowedDomains?.length) {
+      return [{ urlPattern: "*", requestStage: "Request" }];
+    }
     const patterns: any[] = this.blockTypes.map((resourceType) => ({ resourceType, requestStage: "Request" }));
     for (const r of tab.routes) patterns.push({ urlPattern: r.pattern || "*", requestStage: "Request" });
     return patterns;
@@ -184,38 +381,65 @@ export class Browser {
     }
   }
 
-  private async attach(targetId: string): Promise<Tab> {
+  private async applyPendingOriginStorage(tab: Tab, url: string) {
+    if (!this.pendingOriginStorage.size) return;
+    let origin = "";
+    try { origin = new URL(url).origin; } catch { return; }
+    const entry = this.pendingOriginStorage.get(origin);
+    if (!entry) return;
+    const js = `(() => {
+      if (location.origin !== ${JSON.stringify(origin)}) return false;
+      for (const [k, v] of Object.entries(${JSON.stringify(entry.local)})) localStorage.setItem(k, v);
+      for (const [k, v] of Object.entries(${JSON.stringify(entry.session)})) sessionStorage.setItem(k, v);
+      return true;
+    })()`;
+    const r: any = await this.cdp.send("Runtime.evaluate", { expression: js, returnByValue: true }, tab.sessionId).catch(() => null);
+    if (r?.result?.value === true) this.pendingOriginStorage.delete(origin);
+  }
+
+  private async attach(targetId: string, userOwned = false): Promise<Tab> {
     const existing = this.tabs.get(targetId);
     if (existing) return existing;
     const { sessionId } = await this.cdp.send("Target.attachToTarget", { targetId, flatten: true });
+    const vp = this.opts.viewport ? { width: this.opts.viewport.width, height: this.opts.viewport.height } : { width: 1280, height: 800 };
     const tab: Tab = {
       targetId, sessionId, refs: newRefTable(), inflight: new Map(), lastNet: Date.now(), url: "", title: "",
-      navAt: 0, loadAt: 0, fullLoadAt: 0, oopifs: new Map(), rev: 0, requests: new Map(), routes: [], fetchEnabled: false, storageScripts: [],
+      navAt: 0, loadAt: 0, fullLoadAt: 0, docEpoch: 1, oopifs: new Map(), rev: 0, requests: new Map(), routes: [],
+      fetchEnabled: false, unsubs: [], waiters: new Set(), userOwned, lifecycleState: "live", viewport: vp,
     };
     this.tabs.set(targetId, tab);
     const s = sessionId;
-    const on = (ev: string, fn: (p: any) => void) => this.cdp.on(ev, (p, sid) => { if (sid === s) fn(p); });
+    const on = (ev: string, fn: (p: any) => void) => {
+      tab.unsubs.push(this.cdp.on(ev, (p, sid) => { if (sid === s) fn(p); }));
+    };
     on("Network.requestWillBeSent", (p) => {
       const now = Date.now();
       // A new top-level document cancels the old page's loads; their loadingFinished/Failed may never arrive.
       if (p.type === "Document" && p.requestId === p.loaderId && !p.redirectResponse && (!tab.mainFrame || p.frameId === tab.mainFrame)) tab.inflight.clear();
       // Only loads that can still change the DOM gate settling; images, fonts, media and beacons do not.
-      if (DOM_TYPES.has(p.type)) tab.inflight.set(p.requestId, now);
-      if (DOM_TYPES.has(p.type)) tab.lastNet = now;
-      tab.requests.set(p.requestId, {
+      if (DOM_TYPES.has(p.type)) { tab.inflight.set(p.requestId, now); tab.lastNet = now; }
+      const req: NetRequest = {
         id: p.requestId, url: p.request.url, method: p.request.method, type: p.type, ts: now,
+        postData: p.request.postData,
         requestHeaders: p.request.headers,
-      });
+      };
+      tab.requests.set(p.requestId, req);
       if (tab.requests.size > 500) { const oldest = tab.requests.keys().next().value; if (oldest) tab.requests.delete(oldest); }
+      this.notifyTab(tab);
     });
     on("Network.responseReceived", (p) => {
       const r = tab.requests.get(p.requestId);
       if (r) { r.status = p.response.status; r.mime = p.response.mimeType; r.responseHeaders = p.response.headers; }
     });
     const done = (p: any) => {
-      if (tab.inflight.delete(p.requestId)) tab.lastNet = Date.now();
+      if (tab.inflight.delete(p.requestId)) { tab.lastNet = Date.now(); this.notifyTab(tab); }
       const r = tab.requests.get(p.requestId);
-      if (r && typeof p.encodedDataLength === "number") r.size = p.encodedDataLength;
+      if (r) {
+        if (typeof p.encodedDataLength === "number") r.size = p.encodedDataLength;
+        if (this.flowCaptureListener && (r.type === "XHR" || r.type === "Fetch")) {
+          this.flowCaptureListener({ tabId: tab.targetId, sessionId: s, request: r });
+        }
+      }
     };
     on("Network.loadingFinished", done);
     on("Network.loadingFailed", (p) => {
@@ -223,16 +447,33 @@ export class Browser {
       const r = tab.requests.get(p.requestId);
       if (r) r.failed = p.errorText ?? "failed";
     });
-    on("Page.frameNavigated", (p) => { if (!p.frame.parentId) { tab.url = p.frame.url; tab.mainFrame = p.frame.id; } });
-    on("Page.frameRequestedNavigation", (p) => { if (!tab.mainFrame || p.frameId === tab.mainFrame) tab.navAt = Date.now(); });
-    on("Page.frameStartedLoading", (p) => { if (!tab.mainFrame || p.frameId === tab.mainFrame) tab.navAt = Date.now(); });
+    on("Page.frameNavigated", (p) => {
+      if (!p.frame.parentId) {
+        tab.url = p.frame.url;
+        tab.mainFrame = p.frame.id;
+        tab.docEpoch++;
+        tab.refs = newRefTable();
+        tab.last = undefined;
+        tab.cache = undefined;
+        void this.applyPendingOriginStorage(tab, p.frame.url);
+        this.notifyTab(tab);
+      }
+    });
+    on("Page.frameRequestedNavigation", (p) => { if (!tab.mainFrame || p.frameId === tab.mainFrame) { tab.navAt = Date.now(); this.notifyTab(tab); } });
+    on("Page.frameStartedLoading", (p) => { if (!tab.mainFrame || p.frameId === tab.mainFrame) { tab.navAt = Date.now(); this.notifyTab(tab); } });
     // Ready = DOM parsed (DOMContentLoaded) plus a quiet window for scripts/XHR; images and fonts are not waited for.
     on("Page.lifecycleEvent", (p) => {
       if (tab.mainFrame && p.frameId !== tab.mainFrame) return;
-      if (p.name === "DOMContentLoaded") tab.loadAt = Date.now();
-      else if (p.name === "load") tab.fullLoadAt = Date.now();
+      if (p.name === "DOMContentLoaded") {
+        tab.loadAt = Date.now();
+        void this.applyPendingOriginStorage(tab, tab.url);
+        this.notifyTab(tab);
+      } else if (p.name === "load") {
+        tab.fullLoadAt = Date.now();
+        this.notifyTab(tab);
+      }
     });
-    on("Page.navigatedWithinDocument", (p) => { if (!tab.mainFrame || p.frameId === tab.mainFrame) tab.url = p.url; });
+    on("Page.navigatedWithinDocument", (p) => { if (!tab.mainFrame || p.frameId === tab.mainFrame) { tab.url = p.url; this.notifyTab(tab); } });
     on("Page.javascriptDialogOpening", async (p) => {
       // Never let a dialog wedge the agent: accept by default (prompt gets its default text).
       // `--no-auto-dialog` leaves it open so the agent can inspect and answer it.
@@ -250,8 +491,15 @@ export class Browser {
         if (this.console.length > 50) this.console.shift();
       }
     });
-    on("Runtime.exceptionThrown", (p) => { this.console.push(`exception: ${p.exceptionDetails?.exception?.description ?? p.exceptionDetails?.text}`.slice(0, 300)); });
+    on("Runtime.exceptionThrown", (p) => {
+      this.console.push(`exception: ${p.exceptionDetails?.exception?.description ?? p.exceptionDetails?.text}`.slice(0, 300));
+      if (this.console.length > 50) this.console.shift();
+    });
     on("Fetch.requestPaused", (p) => {
+      if (this.allowedDomains?.length && !isHostAllowed(p.request.url, this.allowedDomains)) {
+        this.cdp.send("Fetch.failRequest", { requestId: p.requestId, errorReason: "BlockedByClient" }, s).catch(() => {});
+        return;
+      }
       const route = [...tab.routes].reverse().find((r) =>
         matchGlob(p.request.url, r.pattern) && (!r.resourceTypes?.length || r.resourceTypes.includes(p.resourceType)));
       if (route?.abort) {
@@ -259,11 +507,19 @@ export class Browser {
         return;
       }
       if (route && route.body !== undefined) {
+        const responseHeaders = [{ name: "Content-Type", value: route.contentType ?? "application/json" }];
+        if (route.allowOrigin) {
+          responseHeaders.push(
+            { name: "Access-Control-Allow-Origin", value: route.allowOrigin },
+            { name: "Access-Control-Allow-Methods", value: "GET, POST, PUT, PATCH, DELETE, OPTIONS" },
+            { name: "Access-Control-Allow-Headers", value: "*" },
+          );
+        }
         this.cdp.send("Fetch.fulfillRequest", {
           requestId: p.requestId,
-          responseCode: route.status ?? 200,
-          responseHeaders: [{ name: "Content-Type", value: route.contentType ?? "application/json" }],
-          body: Buffer.from(route.body, "utf8").toString("base64"),
+          responseCode: p.request.method === "OPTIONS" && route.allowOrigin ? 204 : (route.status ?? 200),
+          responseHeaders,
+          body: p.request.method === "OPTIONS" && route.allowOrigin ? "" : Buffer.from(route.body, "utf8").toString("base64"),
         }, s).catch(() => {});
         return;
       }
@@ -293,32 +549,32 @@ export class Browser {
   /** Apply session-wide options that CDP scopes to one page session. */
   private async applyTabOptions(tab: Tab) {
     const s = tab.sessionId;
+    const tasks: Promise<unknown>[] = [];
     if (this.opts.headers && Object.keys(this.opts.headers).length)
-      await this.cdp.send("Network.setExtraHTTPHeaders", { headers: this.opts.headers }, s).catch(() => {});
+      tasks.push(this.cdp.send("Network.setExtraHTTPHeaders", { headers: this.opts.headers }, s).catch(() => {}));
     if (this.opts.userAgent)
-      await this.cdp.send("Network.setUserAgentOverride", { userAgent: this.opts.userAgent }, s).catch(() => {});
+      tasks.push(this.cdp.send("Network.setUserAgentOverride", { userAgent: this.opts.userAgent }, s).catch(() => {}));
     if (this.opts.ignoreHttpsErrors)
-      await this.cdp.send("Security.setIgnoreCertificateErrors", { ignore: true }, s).catch(() => {});
+      tasks.push(this.cdp.send("Security.setIgnoreCertificateErrors", { ignore: true }, s).catch(() => {}));
     if (this.opts.colorScheme && this.opts.colorScheme !== "no-preference")
-      await this.cdp.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: this.opts.colorScheme }] }, s).catch(() => {});
+      tasks.push(this.cdp.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: this.opts.colorScheme }] }, s).catch(() => {}));
     if (this.opts.viewport) {
-      // `setViewport` targets the current tab; during attach the new tab is not current yet.
-      await this.cdp.send("Emulation.setDeviceMetricsOverride", {
+      tasks.push(this.cdp.send("Emulation.setDeviceMetricsOverride", {
         width: this.opts.viewport.width, height: this.opts.viewport.height,
         deviceScaleFactor: this.opts.viewport.scale ?? 1, mobile: false,
-      }, s).catch(() => {});
+      }, s).catch(() => {}));
     }
     for (const file of this.opts.initScripts ?? []) {
       try {
-        const { readFileSync } = await import("node:fs");
-        await this.cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: readFileSync(file, "utf8") }, s);
+        tasks.push(this.cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: readFileSync(file, "utf8") }, s).catch(() => {}));
       } catch { /* missing init script is reported by the launcher, not fatal here */ }
     }
+    if (tasks.length) await Promise.all(tasks);
   }
 
   /** Cross-origin iframes live in their own renderer: attach to each (recursively) so snapshots and refs reach inside. */
   private watchFrames(tab: Tab, parentSid: string) {
-    this.cdp.on("Target.attachedToTarget", async (p, sid) => {
+    tab.unsubs.push(this.cdp.on("Target.attachedToTarget", async (p, sid) => {
       if (sid !== parentSid || p.targetInfo?.type !== "iframe") return;
       const child = p.sessionId as string;
       tab.oopifs.set(p.targetInfo.targetId, child);
@@ -330,14 +586,22 @@ export class Browser {
         this.cdp.send("Page.enable", {}, child),
       ]).catch(() => {});
       this.cdp.send("Runtime.runIfWaitingForDebugger", {}, child).catch(() => {});
-    });
-    this.cdp.on("Target.detachedFromTarget", (p, sid) => {
+    }));
+    tab.unsubs.push(this.cdp.on("Target.detachedFromTarget", (p, sid) => {
       if (sid !== parentSid) return;
       for (const [f, c] of tab.oopifs) if (c === p.sessionId) tab.oopifs.delete(f);
-    });
+    }));
+  }
+
+  private async ensureLive(tab: Tab) {
+    if (tab.lifecycleState === "frozen") {
+      await this.cdp.send("Page.setWebLifecycleState", { state: "active" }, tab.sessionId).catch(() => {});
+      tab.lifecycleState = "live";
+    }
   }
 
   async newTab(url = "about:blank"): Promise<Tab> {
+    if (url !== "about:blank") this.assertUrlAllowed(url);
     const { targetId } = await this.cdp.send("Target.createTarget", { url: "about:blank" });
     this.current = await this.attach(targetId);
     if (url !== "about:blank") await this.goto(url);
@@ -350,15 +614,33 @@ export class Browser {
   }
   send<T = any>(method: string, params: object = {}) { return this.cdp.send<T>(method, params, this.tab().sessionId); }
 
-  /** Wait until no tracked requests are in flight for `idleMs`, capped at `timeoutMs`. */
+  private activeInflightCount(tab: Tab, since = 0): number {
+    const now = Date.now();
+    let active = 0;
+    for (const [id, t] of tab.inflight) {
+      if (now - t > 30_000) tab.inflight.delete(id);
+      else if (t >= since && now - t < STALE_MS) active++;
+    }
+    return active;
+  }
+
   /** After DOMContentLoaded: done at the load event or at 50 ms of script/XHR quiet, whichever comes first (cap 1 s). */
   private async pageReady(navStart: number) {
     const tab = this.tab();
     const end = Date.now() + 1000;
-    while (Date.now() < end) {
+    while (true) {
       if (tab.fullLoadAt >= navStart) return;
-      if (await this.networkIdle(50, 0)) return;
-      await sleep(10);
+      const now = Date.now();
+      if (now >= end) return;
+      const active = this.activeInflightCount(tab);
+      if (active === 0) {
+        const quietLeft = Math.max(0, 50 - (now - tab.lastNet));
+        if (quietLeft === 0) return;
+        const woke = await this.waitTab(tab, () => tab.fullLoadAt >= navStart || this.activeInflightCount(tab) > 0, Math.min(quietLeft, end - now));
+        if (!woke && this.activeInflightCount(tab) === 0) return;
+      } else {
+        await this.waitTab(tab, () => tab.fullLoadAt >= navStart || this.activeInflightCount(tab) === 0, end - now);
+      }
     }
   }
 
@@ -366,82 +648,130 @@ export class Browser {
     const tab = this.tab();
     const end = Date.now() + timeoutMs;
     while (true) {
-      // Requests pending for > STALE_MS are long-polls, beacons or leaked ids: they never block settling.
       const now = Date.now();
-      let active = 0;
-      for (const [id, t] of tab.inflight) { if (now - t > 30_000) tab.inflight.delete(id); else if (now - t < STALE_MS) active++; }
+      const active = this.activeInflightCount(tab, 0);
       // Traffic that predates the action (since) needs no quiet window of its own.
-      if (active === 0 && (tab.lastNet < since || now - tab.lastNet >= idleMs)) return true;
-      if (now >= end) return false;
-      await sleep(15);
+      if (active === 0) {
+        if (tab.lastNet < since) return true;
+        const quietLeft = idleMs - (now - tab.lastNet);
+        if (quietLeft <= 0) return true;
+        if (now >= end) return false;
+        const waitMs = Math.min(quietLeft, end - now);
+        const woke = await this.waitTab(tab, () => this.activeInflightCount(tab, 0) > 0 || tab.lastNet > now, waitMs);
+        if (!woke && this.activeInflightCount(tab, 0) === 0 && Date.now() - tab.lastNet >= idleMs) return true;
+      } else {
+        if (now >= end) return false;
+        await this.waitTab(tab, () => this.activeInflightCount(tab, 0) === 0, Math.min(STALE_MS, end - now));
+      }
     }
   }
 
   async goto(url: string, opts: { timeoutMs?: number } = {}) {
     if (!/^([a-z][a-z0-9+.-]*:\/\/|about:|data:|file:|javascript:|blob:)/i.test(url)) url = (/^(localhost|127\.|\[::1\])/.test(url) ? "http://" : "https://") + url;
+    this.assertUrlAllowed(url);
     const tab = this.tab();
+    await this.ensureLive(tab);
     const timeoutMs = opts.timeoutMs ?? 30_000;
     const since = Date.now();
     const res = await this.send("Page.navigate", { url });
     if (res.errorText) throw new Error(`navigation failed: ${res.errorText} (${url})`);
-    const end = since + timeoutMs;
-    while (res.loaderId && tab.loadAt < since && Date.now() < end) await sleep(10);
+    if (res.loaderId) {
+      await this.waitTab(tab, () => tab.loadAt >= since, timeoutMs);
+    }
     await this.pageReady(since);
-    tab.refs = newRefTable(); tab.last = undefined;
-    return this.info();
+    tab.refs = newRefTable(); tab.last = undefined; tab.cache = undefined;
+    const info = await this.info();
+    this.assertUrlAllowed(info.url);
+    return info;
   }
 
   async info() {
+    const tab = this.tab();
     // A renderer paused on alert/confirm/prompt cannot evaluate JS; the event-maintained
     // tab fields are still current, so callers (click, wait, snapshots) do not block.
-    if (this.pendingDialog) return { url: this.tab().url, title: this.tab().title };
-    const r = await this.evaluate("({url: location.href, title: document.title})");
-    return r as { url: string; title: string };
+    if (this.pendingDialog) return { url: tab.url, title: tab.title, webmcp: 0 };
+    const r = await this.evaluate(`(() => {
+      let wm = 0;
+      const mc = navigator.modelContext || window.modelContext;
+      if (mc) wm = Array.isArray(mc.tools) ? mc.tools.length : 1;
+      else if (document.querySelector('script[type="application/webmcp+json"]')) wm = 1;
+      return { url: location.href, title: document.title, webmcp: wm };
+    })()`);
+    if (r?.url) { tab.url = r.url; tab.title = r.title ?? tab.title; }
+    return r as { url: string; title: string; webmcp?: number };
+  }
+
+  /** Fast event-tracked url/title for action receipts without an extra JS round-trip. */
+  fastInfo() {
+    const tab = this.tab();
+    return { url: tab.url, title: tab.title };
   }
 
   async evaluate(expression: string, awaitPromise = true) {
-    // Is this a single expression or a statement list? Ask the parser, not a regex.
-    // A `/return/` test cannot tell a top-level `return` (which needs a function body)
-    // from one inside a nested callback (which is just part of an expression), and
-    // misreading the second case wraps the expression in a body: the value is
-    // discarded, the call still succeeds, and the caller gets `undefined`.
-    // The keyword probes for the fallback run on a copy with strings/comments stripped.
+    const tab = this.tab();
+    await this.ensureLive(tab);
     const code = expression.trim();
     const bare = stripLiterals(code);
     const src = isExpression(code)
       ? code
       : isAsyncExpression(code) ? `(async () => (${code.replace(/;\s*$/, "")}))()`
       : /\bawait\b/.test(bare) || /\breturn\b/.test(bare) ? `(async () => { ${code} })()`
-      : code; // a statement list: leave it be so the console-style completion value survives
+      : code;
     const r: any = await this.send("Runtime.evaluate", { expression: src, awaitPromise, returnByValue: true, userGesture: true });
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
     return r.result?.value;
   }
 
-  /** Cookies (all origins) + localStorage/sessionStorage of the current origin, as JSON. */
-  async saveState() {
+  /** Cookies (all origins) + localStorage/sessionStorage across ALL open tabs/origins, as JSON. */
+  async saveState(): Promise<SavedState> {
     const { cookies } = await this.send("Network.getAllCookies", {});
-    const storage = await this.evaluate(`({ origin: location.origin, local: Object.fromEntries(Object.entries(localStorage)), session: Object.fromEntries(Object.entries(sessionStorage)) })`).catch(() => null);
-    return { version: 1, savedAt: new Date().toISOString(), cookies, origins: storage && storage.origin !== "null" ? [storage] : [] };
+    const seen = new Set<string>();
+    const origins: SavedOriginStorage[] = [];
+    for (const tab of this.tabs.values()) {
+      if (tab.lifecycleState === "frozen") continue;
+      const r: any = await this.cdp.send("Runtime.evaluate", {
+        expression: `(() => {
+          try {
+            if (!location.origin || location.origin === 'null') return null;
+            return {
+              origin: location.origin,
+              local: Object.fromEntries(Object.entries(localStorage)),
+              session: Object.fromEntries(Object.entries(sessionStorage)),
+            };
+          } catch { return null; }
+        })()`,
+        returnByValue: true,
+      }, tab.sessionId).catch(() => null);
+      const st = r?.result?.value;
+      if (st && st.origin && !seen.has(st.origin)) {
+        seen.add(st.origin);
+        origins.push(st);
+      }
+    }
+    return { version: 2, savedAt: new Date().toISOString(), cookies: cookies ?? [], origins };
   }
 
-  /** Restore saved state: cookies now; storage for each origin is written when that origin is open (and right now if it is). */
-  async loadState(state: { cookies?: any[]; origins?: { origin: string; local?: Record<string, string>; session?: Record<string, string> }[] }) {
+  /**
+   * Restore saved state: cookies immediately; storage for each origin is written ONCE when that
+   * origin is open (now or upon first navigation to that origin) — never overwriting refreshed
+   * tokens on subsequent reloads.
+   */
+  async loadState(state: { cookies?: any[]; origins?: SavedOriginStorage[] }) {
     if (state.cookies?.length) {
       const cookies = state.cookies.map(({ size, session, ...c }: any) => (session || c.expires < 0 ? { ...c, expires: undefined } : c));
       await this.send("Network.setCookies", { cookies });
     }
-    const tab = this.tab();
-    // A second state load must replace the first, not stack another set of new-document scripts on the tab.
-    for (const id of tab.storageScripts) await this.cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: id }, tab.sessionId).catch(() => {});
-    tab.storageScripts = [];
+    this.pendingOriginStorage.clear();
     let applied = 0;
     for (const o of state.origins ?? []) {
-      const js = `(() => { if (location.origin !== ${JSON.stringify(o.origin)}) return false; for (const [k, v] of Object.entries(${JSON.stringify(o.local ?? {})})) localStorage.setItem(k, v); for (const [k, v] of Object.entries(${JSON.stringify(o.session ?? {})})) sessionStorage.setItem(k, v); return true; })()`;
-      const added: any = await this.send("Page.addScriptToEvaluateOnNewDocument", { source: js }).catch(() => null);
-      if (added?.identifier) tab.storageScripts.push(added.identifier);
-      const r: any = await this.send("Runtime.evaluate", { expression: js, returnByValue: true }).catch(() => null);
-      if (r?.result?.value === true) applied++;
+      if (!o.origin || o.origin === "null") continue;
+      this.pendingOriginStorage.set(o.origin, { local: o.local ?? {}, session: o.session ?? {} });
+      for (const tab of this.tabs.values()) {
+        if (tab.url && tab.url.startsWith(o.origin)) {
+          await this.applyPendingOriginStorage(tab, tab.url);
+          if (!this.pendingOriginStorage.has(o.origin)) { applied++; break; }
+        }
+      }
     }
     return { cookies: state.cookies?.length ?? 0, origins: state.origins?.length ?? 0, applied };
   }
@@ -451,47 +781,67 @@ export class Browser {
    * page and option set. `full` forces a full snapshot and resets the baseline; `json` returns the
    * compact machine-applicable form (`full` | `unchanged` | `delta` + revision).
    */
-  async snapshot(opts: SnapshotOptions & { diff?: boolean; full?: boolean; json?: boolean; cacheMs?: number } = {}) {
+  async snapshot(opts: SnapshotOptions & { diff?: boolean; full?: boolean; json?: boolean; cacheMs?: number; selector?: string; rootRef?: string } = {}) {
     const tab = this.tab();
+    await this.ensureLive(tab);
     if (this.pendingDialog) return `dialog pending: ${this.pendingDialog.type}: ${this.pendingDialog.message} — use mb dialog accept|dismiss`;
-    const ttl = opts.diff || opts.json || opts.full ? 0 : opts.cacheMs ?? snapshotCacheMs();
-    const sig = JSON.stringify([!!opts.interactive, opts.maxText ?? 80, opts.maxLines ?? DEFAULT_MAX_LINES, opts.compact ?? null, opts.maxInline ?? null, opts.maxProse ?? null]);
-    // Serve the last snapshot when the page version is unchanged; the MutationObserver has already seen
-    // every prior mutation by the time this command runs, so an unchanged version means an unchanged page.
+    const ttl = opts.diff || opts.json || opts.full || opts.selector || opts.rootRef || opts.viewportOnly ? 0 : opts.cacheMs ?? snapshotCacheMs();
+    const sig = JSON.stringify([!!opts.interactive, opts.maxText ?? 80, opts.maxLines ?? DEFAULT_MAX_LINES, opts.compact ?? null, opts.maxInline ?? null, opts.maxProse ?? null, !!opts.viewportOnly, opts.selector ?? null, opts.rootRef ?? null]);
     if (ttl > 0 && tab.cache && tab.cache.sig === sig && !this.dialogs.length && Date.now() - tab.cache.at < ttl) {
       const version = await this.docVersion();
       if (version !== undefined && version === tab.cache.version) return tab.cache.text;
     }
-    const res = await takeSnapshot(this.cdp, tab.sessionId, tab.refs, opts, tab.oopifs);
-    const { url, title } = await this.info();
+
+    let roots: Set<number> | undefined;
+    if (opts.rootRef) {
+      const el = await this.resolve(opts.rootRef);
+      roots = new Set([el.bid]);
+    } else if (opts.selector) {
+      const bids = await this.queryAllCss(opts.selector, { sid: tab.sessionId });
+      if (!bids.length) throw new ActionError("not_found", `snapshot --selector matched nothing: ${opts.selector}`);
+      roots = new Set(bids);
+    }
+
+    const snapOpts: SnapshotOptions = {
+      ...opts,
+      roots,
+      viewportSize: tab.viewport,
+      docEpoch: tab.docEpoch,
+    };
+    const [res, { url, title, webmcp }] = await Promise.all([
+      takeSnapshot(this.cdp, tab.sessionId, tab.refs, snapOpts, tab.oopifs),
+      this.info(),
+    ]);
     const extra: string[] = [];
     if (this.dialogs.length) extra.push(`dialogs: ${this.dialogs.splice(0).join(" | ")}`);
+    if (webmcp) extra.push(`webmcp: tools available (run \`mb webmcp list\`)`);
     const head = `# ${title} — ${url}\n${extra.length ? extra.join("\n") + "\n" : ""}`;
-    // Every option that changes the rendered tree belongs in the key: a snapshot taken with
-    // --max-text 20 is not a baseline for one taken with the default.
     const key = JSON.stringify([
       url, !!opts.interactive, opts.maxText ?? 80, opts.maxLines ?? DEFAULT_MAX_LINES,
       opts.compact ?? null, opts.maxInline ?? null, opts.maxProse ?? null,
+      !!opts.viewportOnly, opts.selector ?? null, opts.rootRef ?? null,
     ]);
     const lines = res.text.split("\n");
     const prev = !opts.full && tab.last?.key === key ? tab.last : undefined;
     const rev = ++tab.rev;
     tab.last = { key, lines, rev };
     if (opts.diff && prev) {
-      const d = renderDiff(prev.lines, lines);
-      if (!d.added && !d.removed) {
-        if (opts.json) return JSON.stringify({ kind: "unchanged", revision: rev });
-        return `unchanged rev ${rev}${extra.length ? `\n${extra.join("\n")}` : ""}`;
-      }
-      if (d.text.length < res.text.length * 0.7) {
-        if (opts.json) {
-          const change: TreeChange = treeChange(prev.lines, lines);
-          const delta = JSON.stringify({ kind: "delta", baseRevision: prev.rev, revision: rev, treeChange: change });
-          // The splice is contiguous, so two distant edits can be much larger than the Myers
-          // text diff. Fall back to a full tree when the patch would not save space.
-          if (delta.length < res.text.length * 0.7) return delta;
-        } else {
-          return `${head}(diff rev ${prev.rev}→${rev}: +${d.added} -${d.removed}, ${d.same} unchanged)\n${d.text}`;
+      // Bound Myers edit distance so full-page churn bails in <1 ms instead of allocating tens of MB.
+      const maxD = Math.max(64, Math.ceil(Math.max(prev.lines.length, lines.length) * 0.7));
+      const d = renderDiff(prev.lines, lines, { maxD });
+      if (!d.aborted) {
+        if (!d.added && !d.removed) {
+          if (opts.json) return JSON.stringify({ kind: "unchanged", revision: rev });
+          return `unchanged rev ${rev}${extra.length ? `\n${extra.join("\n")}` : ""}`;
+        }
+        if (d.text.length < res.text.length * 0.7) {
+          if (opts.json) {
+            const change: TreeChange = treeChange(prev.lines, lines);
+            const delta = JSON.stringify({ kind: "delta", baseRevision: prev.rev, revision: rev, treeChange: change });
+            if (delta.length < res.text.length * 0.7) return delta;
+          } else {
+            return `${head}(diff rev ${prev.rev}→${rev}: +${d.added} -${d.removed}, ${d.same} unchanged)\n${d.text}`;
+          }
         }
       }
     }
@@ -507,7 +857,7 @@ export class Browser {
   /** Raw snapshot text with no header or diff bookkeeping (used by `diff url` and baseline diffs). */
   async snapshotText(opts: SnapshotOptions = {}): Promise<string> {
     const tab = this.tab();
-    return (await takeSnapshot(this.cdp, tab.sessionId, tab.refs, opts, tab.oopifs)).text;
+    return (await takeSnapshot(this.cdp, tab.sessionId, tab.refs, { ...opts, viewportSize: tab.viewport, docEpoch: tab.docEpoch }, tab.oopifs)).text;
   }
 
   /** Cheap page fingerprint: the URL plus a MutationObserver counter installed once per document. */
@@ -519,7 +869,6 @@ export class Browser {
           o.mo.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
           window.__monadObs = o;
         }
-        // id is fresh per document, so a reload of the same URL is never mistaken for the cached one.
         return location.href + "|" + window.__monadObs.id + "|" + window.__monadObs.n;
       `);
       return typeof v === "string" ? v : undefined;
@@ -528,7 +877,7 @@ export class Browser {
 
   /**
    * Resolve a target to a backendNodeId. Accepts `@N` refs, `text=Label`, `role=button[:name]`, or CSS.
-   * Refs self-heal: if the ref'd node was re-rendered, it is re-found by its role + accessible name.
+   * Refs self-heal within the same document only when unambiguous; refs from a replaced document fail fast.
    */
   async resolve(target: string, verify = true): Promise<El> {
     const tab = this.tab();
@@ -538,7 +887,10 @@ export class Browser {
     if (m) {
       const n = Number(m[1]);
       const ref = tab.refs.byRef.get(n);
-      if (!ref) throw new Error(`unknown ref @${n} — take a fresh snapshot`);
+      if (!ref) throw new ActionError("stale_ref", `unknown ref @${n} — take a fresh snapshot`);
+      if (ref.epoch !== undefined && ref.epoch !== tab.docEpoch) {
+        throw new ActionError("stale_ref", `@${n} (${ref.role} "${ref.name}") is from a previous document — take a fresh snapshot`);
+      }
       if (!verify || await this.isAttached(ref.el)) return ref.el;
       // Self-heal by role + name (top document only).
       let healed = ref.name && !ref.el.owner ? await this.queryAX(ref.name, ref.role === "clickable" ? undefined : ref.role) : [];
@@ -546,51 +898,77 @@ export class Browser {
       const TEXT_ROLES = ["textbox", "searchbox", "combobox"];
       if (!healed.length && ref.name && !ref.el.owner && TEXT_ROLES.includes(ref.role))
         for (const r of TEXT_ROLES) if (r !== ref.role && (healed = await this.queryAX(ref.name, r)).length) break;
-      // One match: that is it. Several (a re-render can duplicate names): the same position among them as at snapshot time.
-      const pick = healed.length === 1 ? healed[0] : healed.length > 1 ? healed[Math.min(ref.ord ?? 0, healed.length - 1)] : undefined;
+      let pick: number | undefined;
+      if (healed.length === 1) {
+        pick = healed[0];
+      } else if (healed.length > 1) {
+        // Safe disambiguation: match by hint first (testid / #id / name), else only accept ordinal when total count didn't change.
+        if (ref.hint) {
+          const matched = await this.matchByHint(healed, ref.hint, tab.sessionId);
+          if (matched.length === 1) pick = matched[0];
+        }
+        if (pick === undefined && ref.count !== undefined && healed.length === ref.count && ref.ord !== undefined && ref.ord < healed.length) {
+          pick = healed[ref.ord];
+        }
+        if (pick === undefined) {
+          throw new ActionError("ambiguous", `@${n} (${ref.role} "${ref.name}") re-rendered ambiguously (${healed.length} matches) — take a fresh snapshot`);
+        }
+      }
       if (pick !== undefined) {
         tab.refs.byBackend.delete(elKey(ref.el));
         ref.el = top(pick);
         tab.refs.byBackend.set(elKey(ref.el), n);
         return ref.el;
       }
-      throw new Error(`@${n} (${ref.role} "${ref.name}") is gone from the page — take a fresh snapshot`);
+      throw new ActionError("stale_ref", `@${n} (${ref.role} "${ref.name}") is gone from the page — take a fresh snapshot`);
     }
-    // Name/role/CSS targets search the top document first (the common case, no frame discovery),
-    // then every same-process and out-of-process frame.
     const topDoc: DocRef = { sid: tab.sessionId };
     const loc = /^(label|placeholder|alt|title|testid|nth)=([\s\S]+)$/.exec(t);
     if (loc) {
       const hit = await this.findByLocator(loc[1], loc[2], topDoc);
-      if (!hit) throw new Error(`no element matches ${loc[1]}=${loc[2]}`);
+      if (!hit) throw new ActionError("not_found", `no element matches ${loc[1]}=${loc[2]}`);
       return hit;
     }
     if (t.startsWith("text~=")) {
       const name = t.slice(6);
       const hit = await this.findInFrames(name, undefined, topDoc, true);
-      if (!hit) throw new Error(`no element containing "${name}"`);
+      if (!hit) throw new ActionError("not_found", `no element containing "${name}"`);
       return hit;
     }
     if (t.startsWith("text=")) {
       const name = t.slice(5);
       const hit = await this.findInFrames(name, undefined, topDoc);
-      if (!hit) throw new Error(`no element named "${name}"`);
+      if (!hit) throw new ActionError("not_found", `no element named "${name}"`);
       return hit;
     }
     const rm = /^role=([\w-]+)(?::(.+))?$/.exec(t);
     if (rm) {
       const hit = await this.findInFrames(rm[2], rm[1], topDoc);
-      if (!hit) throw new Error(`no ${rm[1]}${rm[2] ? ` named "${rm[2]}"` : ""}`);
+      if (!hit) throw new ActionError("not_found", `no ${rm[1]}${rm[2] ? ` named "${rm[2]}"` : ""}`);
       return hit;
     }
     const topBid = await this.queryCss(t, topDoc);
     if (topBid !== undefined) return top(topBid);
     for (const d of await this.frameDocs()) {
-      if (d.sid === tab.sessionId && d.frameId === undefined) continue; // top already tried
+      if (d.sid === tab.sessionId && d.frameId === undefined) continue;
       const bid = await this.queryCss(t, d);
       if (bid !== undefined) return this.elFor(bid, d);
     }
-    throw new Error(`no element matches selector: ${t}`);
+    throw new ActionError("not_found", `no element matches selector: ${t}`);
+  }
+
+  private async matchByHint(bids: number[], hint: string, sid: string): Promise<number[]> {
+    const out: number[] = [];
+    for (const bid of bids) {
+      const ok = await this.callOn({ sid, bid }, `function(h) {
+        if (h.startsWith('testid=')) return this.getAttribute('data-testid') === h.slice(7) || this.getAttribute('data-test-id') === h.slice(7);
+        if (h.startsWith('#')) return this.id === h.slice(1);
+        if (h.startsWith('name=')) return this.getAttribute('name') === h.slice(5);
+        return false;
+      }`, [hint]).catch(() => false);
+      if (ok) out.push(bid);
+    }
+    return out;
   }
 
   private elFor(bid: number, d: DocRef): El { return { sid: d.sid, bid, owner: d.owner }; }
@@ -600,14 +978,14 @@ export class Browser {
     const topIds = await this.queryAX(name, role, topDoc, fuzzy);
     if (topIds.length) return this.elFor(topIds[0], topDoc);
     for (const d of await this.frameDocs()) {
-      if (d.sid === topDoc.sid && d.frameId === undefined) continue; // already tried
+      if (d.sid === topDoc.sid && d.frameId === undefined) continue;
       const ids = await this.queryAX(name, role, d, fuzzy);
       if (ids.length) return this.elFor(ids[0], d);
     }
     return undefined;
   }
 
-  /** `label=`, `placeholder=`, `alt=`, `title=`, `testid=` and `nth=N:selector` targets, across frames. */
+  /** `label=`, `placeholder=`, `alt=`, `title=`, `testid=` and `nth=N:selector` targets, piercing open Shadow DOM and frames. */
   private async findByLocator(kind: string, value: string, topDoc: DocRef): Promise<El | undefined> {
     let expr: string;
     if (kind === "nth") {
@@ -615,42 +993,42 @@ export class Browser {
       if (!m) throw new Error(`usage: nth=<index>:<css selector>`);
       const n = Number(m[1]);
       const index = n < 0 ? `a.length + (${n})` : String(n);
-      expr = `(() => { const a = document.querySelectorAll(${JSON.stringify(m[2])}); return a[${index}] ?? null; })()`;
+      expr = `(() => { ${DEEP_SHADOW_HELPER} const a = __mbDeepAll(document, ${JSON.stringify(m[2])}); return a[${index}] ?? null; })()`;
     } else if (kind === "label") {
       expr = `(() => {
+        ${DEEP_SHADOW_HELPER}
         const v = ${JSON.stringify(value)};
         const norm = (e) => (e.textContent || '').replace(/\\s+/g, ' ').trim();
-        const all = [...document.querySelectorAll('label')];
+        const all = __mbDeepAll(document, 'label');
         const hit = all.find(e => norm(e) === v) || all.find(e => norm(e).includes(v));
         if (!hit) return null;
         if (hit.control) return hit.control;
-        if (hit.htmlFor) return document.getElementById(hit.htmlFor) || hit;
+        if (hit.htmlFor) {
+          const root = hit.getRootNode?.() || document;
+          return root.getElementById?.(hit.htmlFor) || document.getElementById(hit.htmlFor) || hit;
+        }
         return hit.querySelector('input,select,textarea,button') || hit;
       })()`;
     } else {
       const attr = kind === "testid" ? "data-testid" : kind;
       expr = `(() => {
+        ${DEEP_SHADOW_HELPER}
         const v = ${JSON.stringify(value)};
-        const all = [...document.querySelectorAll(${JSON.stringify("[" + attr + "]")})];
+        const all = __mbDeepAll(document, ${JSON.stringify("[" + attr + "]")});
         const hit = all.find(e => e.getAttribute(${JSON.stringify(attr)}) === v) || all.find(e => (e.getAttribute(${JSON.stringify(attr)}) || '').includes(v));
-        if (!hit) return null;
-        return hit;
+        return hit ?? null;
       })()`;
     }
-    const docs = [topDoc, ...(await this.frameDocs())];
-    for (const d of docs) {
-      if (d.sid === topDoc.sid && d.frameId === undefined && d !== topDoc) continue;
+    const topBid = await this.queryExpr(expr, topDoc);
+    if (topBid !== undefined) return this.elFor(topBid, topDoc);
+    for (const d of await this.frameDocs()) {
+      if (d.sid === topDoc.sid && d.frameId === undefined) continue;
       const bid = await this.queryExpr(expr, d);
       if (bid !== undefined) return this.elFor(bid, d);
     }
     return undefined;
   }
 
-  /**
-   * Every document a target can live in: the top document, same-process child frames (a `frameId` within
-   * the tab session), and out-of-process frames (their own session). Each carries the `<iframe>` owner chain
-   * so clicks and fills inside a frame land at the right page coordinates.
-   */
   private async frameDocs(): Promise<DocRef[]> {
     const tab = this.tab();
     const mainSid = tab.sessionId;
@@ -680,8 +1058,6 @@ export class Browser {
     };
     const mainTree = await this.cdp.send<any>("Page.getFrameTree", {}, mainSid).catch(() => null);
     await visit(mainSid, mainTree?.frameTree, undefined, 0);
-    // Cross-origin frames are sometimes absent from their parent's frame tree: locate the hosting <iframe>
-    // in whichever session can resolve it (same trick the snapshot uses).
     for (const [fid, oopSid] of tab.oopifs) {
       if (seenFrames.has(fid)) continue;
       seenFrames.add(fid);
@@ -703,9 +1079,12 @@ export class Browser {
     try {
       const { object } = await this.cdp.send("DOM.resolveNode", { backendNodeId: el.bid }, el.sid);
       if (!object?.objectId) return false;
-      const r: any = await this.cdp.send("Runtime.callFunctionOn", { objectId: object.objectId, functionDeclaration: "function(){return this.isConnected}", returnByValue: true }, el.sid);
-      this.cdp.send("Runtime.releaseObject", { objectId: object.objectId }, el.sid).catch(() => {});
-      return r.result?.value === true;
+      try {
+        const r: any = await this.cdp.send("Runtime.callFunctionOn", { objectId: object.objectId, functionDeclaration: "function(){return this.isConnected}", returnByValue: true }, el.sid);
+        return r.result?.value === true;
+      } finally {
+        this.cdp.send("Runtime.releaseObject", { objectId: object.objectId }, el.sid).catch(() => {});
+      }
     } catch { return false; }
   }
 
@@ -713,7 +1092,6 @@ export class Browser {
   private async queryAX(name?: string, role?: string, doc: DocRef = { sid: this.tab().sessionId }, fuzzy = false): Promise<number[]> {
     let nodes: any[];
     if (doc.frameId || fuzzy) {
-      // queryAXTree cannot be scoped to a frame; getFullAXTree can, so fetch and filter locally.
       const r = await this.cdp.send<any>("Accessibility.getFullAXTree", doc.frameId ? { frameId: doc.frameId } : {}, doc.sid);
       const want = name === undefined ? undefined : normText(name);
       nodes = (r.nodes ?? []).filter((n: any) => {
@@ -729,8 +1107,6 @@ export class Browser {
       if (role) params.role = role;
       nodes = (await this.cdp.send<any>("Accessibility.queryAXTree", params, doc.sid)).nodes ?? [];
     }
-    // AX trees contain non-element nodes (StaticText/InlineTextBox/LineBreak). They have layout quads, so the
-    // visibility filter below kept them, and callOn() then acted on a Text node (no getClientRects).
     const NON_ELEMENT = new Set(["StaticText", "InlineTextBox", "LineBreak", "none", "presentation"]);
     const ids: number[] = nodes
       .filter((n: any) => !n.ignored && n.backendDOMNodeId && !NON_ELEMENT.has(n.role?.value ?? ""))
@@ -752,23 +1128,41 @@ export class Browser {
     const objectId = r?.result?.objectId;
     if (!objectId) return undefined;
     try {
-      // describeNode takes an objectId directly and works for objects from an isolated world.
       const { node } = await this.cdp.send<any>("DOM.describeNode", { objectId }, doc.sid);
       return node?.backendNodeId;
     } catch { return undefined; }
     finally { this.cdp.send("Runtime.releaseObject", { objectId }, doc.sid).catch(() => {}); }
   }
 
-  /** `document.querySelector` in one document, returned as a backendNodeId. */
+  /** `document.querySelector` piercing open Shadow DOM when needed, returned as a backendNodeId. */
   private queryCss(selector: string, doc: DocRef): Promise<number | undefined> {
-    return this.queryExpr(`document.querySelector(${JSON.stringify(selector)})`, doc);
+    return this.queryExpr(`(() => { ${DEEP_SHADOW_HELPER} return __mbDeepOne(document, ${JSON.stringify(selector)}); })()`, doc);
   }
 
-  /**
-   * Input events can block their CDP response while a JavaScript dialog is open (the renderer is
-   * paused). A short timeout keeps a dialog from wedging the command; the event itself was
-   * delivered, and `dialog status`/`accept` can proceed.
-   */
+  /** All matching elements for a CSS selector (piercing open Shadow DOM), as backendNodeIds. */
+  private async queryAllCss(selector: string, doc: DocRef): Promise<number[]> {
+    const r: any = await this.cdp.send<any>("Runtime.evaluate", {
+      expression: `(() => { ${DEEP_SHADOW_HELPER} return __mbDeepAll(document, ${JSON.stringify(selector)}); })()`,
+      returnByValue: false,
+    }, doc.sid).catch(() => null);
+    const arrId = r?.result?.objectId;
+    if (!arrId) return [];
+    const out: number[] = [];
+    try {
+      const props = await this.cdp.send<any>("Runtime.getProperties", { objectId: arrId, ownProperties: true }, doc.sid);
+      for (const p of props.result ?? []) {
+        if (!/^\d+$/.test(p.name) || !p.value?.objectId) continue;
+        try {
+          const { node } = await this.cdp.send<any>("DOM.describeNode", { objectId: p.value.objectId }, doc.sid);
+          if (node?.backendNodeId) out.push(node.backendNodeId);
+        } catch { /* ignore */ }
+      }
+    } finally {
+      this.cdp.send("Runtime.releaseObject", { objectId: arrId }, doc.sid).catch(() => {});
+    }
+    return out;
+  }
+
   private async sendInput(method: string, params: any, timeoutMs = 2000) {
     try { await this.cdp.send(method, params, this.tab().sessionId, timeoutMs); }
     catch (e) {
@@ -779,26 +1173,28 @@ export class Browser {
 
   private async objectId(el: El) {
     const { object } = await this.cdp.send("DOM.resolveNode", { backendNodeId: el.bid }, el.sid);
-    if (!object?.objectId) throw new Error("element is no longer attached — take a fresh snapshot");
+    if (!object?.objectId) throw new ActionError("stale_ref", "element is no longer attached — take a fresh snapshot");
     return object.objectId as string;
   }
 
   async callOn(el: El, fn: string, args: unknown[] = []) {
     const objectId = await this.objectId(el);
-    const r: any = await this.cdp.send("Runtime.callFunctionOn", {
-      objectId, functionDeclaration: fn, arguments: args.map((value) => ({ value })), returnByValue: true, awaitPromise: true,
-    }, el.sid);
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
-    return r.result?.value;
+    try {
+      const r: any = await this.cdp.send("Runtime.callFunctionOn", {
+        objectId, functionDeclaration: fn, arguments: args.map((value) => ({ value })), returnByValue: true, awaitPromise: true,
+      }, el.sid);
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
+      return r.result?.value;
+    } finally {
+      this.cdp.send("Runtime.releaseObject", { objectId }, el.sid).catch(() => {});
+    }
   }
 
-  /** Page offset of the viewport that `el`'s session reports coordinates in (non-zero only inside out-of-process iframes). */
   private async rootOffset(el: El): Promise<{ x: number; y: number }> {
     let o = el.owner;
     while (o && o.sid === el.sid) o = o.owner;
     return o ? this.contentOrigin(o) : { x: 0, y: 0 };
   }
-  /** Page coordinates of an <iframe> element's content box: where its document's viewport starts. */
   private async contentOrigin(frameEl: El): Promise<{ x: number; y: number }> {
     const { model } = await this.cdp.send<any>("DOM.getBoxModel", { backendNodeId: frameEl.bid }, frameEl.sid);
     const off = await this.rootOffset(frameEl);
@@ -817,12 +1213,10 @@ export class Browser {
     } catch { return null; }
   }
 
-  /** Bounding box of an element in the top document's viewport coordinates. */
   private async quadBox(el: El): Promise<{ x: number; y: number; w: number; h: number } | null> {
     try {
       const { quads } = await this.cdp.send<any>("DOM.getContentQuads", { backendNodeId: el.bid }, el.sid);
       if (!quads?.length) return null;
-      // Largest quad wins (wrapped inline links have several).
       let best = quads[0], area = 0;
       for (const q of quads) { const a = Math.abs((q[2] - q[0]) * (q[5] - q[1])); if (a > area) { area = a; best = q; } }
       if (area < 1) return null;
@@ -846,25 +1240,27 @@ export class Browser {
   }
 
   /**
-   * Auto-wait until the element can receive input: attached, visible, stable (not animating),
+   * Auto-wait until the element can receive input: attached, visible, in-viewport, stable,
    * enabled, and not covered by another element at its center. Returns the point to act on.
    */
   async actionable(target: string, opts: { timeoutMs?: number; enabled?: boolean; hitTest?: boolean } = {}): Promise<{ id: El; x: number; y: number }> {
+    const tab = this.tab();
+    await this.ensureLive(tab);
     const end = Date.now() + (opts.timeoutMs ?? this.actionTimeout);
     let reason = "not found";
     let scrolled = false;
-    // A page still loading scripts may be about to hydrate (and replace) the target: give it up to 500 ms of quiet
-    // first. Returns immediately when already idle; on very chatty pages set MONAD_PRE_ACTION_QUIET_MS=0 to opt out.
-    await this.networkIdle(50, Number(process.env.MONAD_PRE_ACTION_QUIET_MS ?? 500));
+    // Only wait for hydration quiet when DOM-changing traffic is actually in flight.
+    const quietCap = Number(process.env.MONAD_PRE_ACTION_QUIET_MS ?? 500);
+    if (quietCap > 0 && this.activeInflightCount(tab) > 0) {
+      await this.networkIdle(50, quietCap);
+    }
     let goneSince: number | undefined;
-    let verify = false; // refs are trusted first (saves two round trips); a detached node takes the self-healing path
+    let verify = false; // refs are trusted first (saves round trips); a detached node takes the self-healing path
     while (true) {
       try {
         const id = await this.resolve(target, verify);
-        if (!scrolled) { await this.scrollIntoView(id); scrolled = true; }
-        // One round trip does every check in the element's own document and returns the point to act on
-        // (viewport coordinates of that document). Stability: only elements with running animations wait a frame.
-        const r = await this.callOn(id, `async function(hit, needEnabled){
+        // Check viewport + visibility + stability + enabled + hit-test in ONE round-trip; only scroll if offscreen.
+        const r = await this.callOn(id, `async function(hit, needEnabled, allowOffscreen){
           const el = this;
           if (!el.isConnected) return { s: 'detached' };
           const run = (el.ownerDocument.getAnimations?.() ?? []).filter(a => a.playState === 'running' && a.effect?.target && (a.effect.target === el || a.effect.target.contains?.(el)));
@@ -873,7 +1269,9 @@ export class Browser {
           for (const q of el.getClientRects()) { const a = q.width * q.height; if (a > area) { area = a; best = q; } }
           if (!best || area < 1) return { s: 'not visible' };
           const x = best.left + best.width / 2, y = best.top + best.height / 2;
-          if (needEnabled && (el.disabled || el.closest('[aria-disabled="true"],fieldset[disabled]'))) return { s: 'disabled' };
+          const win = el.ownerDocument.defaultView || window;
+          if (!allowOffscreen && (x < 0 || y < 0 || x > win.innerWidth || y > win.innerHeight)) return { s: 'offscreen' };
+          if (needEnabled && (el.disabled || el.closest('[aria-disabled="true"],fieldset[disabled]'))) return { s: 'disabled', code: 'disabled' };
           const st = getComputedStyle(el);
           if (st.visibility === 'hidden' || st.pointerEvents === 'none') return { s: 'not interactable (' + (st.visibility === 'hidden' ? 'hidden' : 'pointer-events:none') + ')' };
           if (run.length) return { s: 'still moving', x, y };
@@ -883,8 +1281,13 @@ export class Browser {
           if (!e || el === e || el.contains(e) || e.contains(el)) return { s: 'ok', x, y };
           if (el.labels && [...el.labels].some(l => l === e || l.contains(e))) return { s: 'ok', x, y };
           const d = e.closest('[role],button,a,input,dialog') || e;
-          return { s: 'covered by ' + d.tagName.toLowerCase() + (d.id ? '#' + d.id : '') + (d.className && typeof d.className === 'string' ? '.' + d.className.trim().split(/\\s+/)[0] : '') + ' "' + (d.innerText || '').trim().slice(0, 40) + '"' };
-        }`, [opts.hitTest !== false, opts.enabled !== false]);
+          return { s: 'covered by ' + d.tagName.toLowerCase() + (d.id ? '#' + d.id : '') + (d.className && typeof d.className === 'string' ? '.' + d.className.trim().split(/\\s+/)[0] : '') + ' "' + (d.innerText || '').trim().slice(0, 40) + '"', code: 'covered' };
+        }`, [opts.hitTest !== false, opts.enabled !== false, scrolled]);
+        if (r?.s === "offscreen" && !scrolled) {
+          await this.scrollIntoView(id);
+          scrolled = true;
+          continue;
+        }
         if (r?.s === "ok") {
           const org = id.owner ? await this.contentOrigin(id.owner) : { x: 0, y: 0 };
           return { id, x: r.x + org.x, y: r.y + org.y };
@@ -893,99 +1296,162 @@ export class Browser {
         if (reason === "detached" && !verify) { verify = true; scrolled = false; continue; }
         if (reason === "not visible" || reason === "detached") scrolled = false;
       } catch (e: any) {
+        if (e instanceof ActionError && (e.code === "ambiguous" || e.code === "domain_blocked")) throw e;
         reason = e?.message ?? String(e);
-        if (/unknown ref/.test(reason)) throw e;
-        // A ref whose node vanished may be mid re-render (e.g. a lazily hydrated widget): keep healing, but not for long.
+        if (/unknown ref|previous document/.test(reason)) throw e;
         if (/is gone from the page/.test(reason) && Date.now() > Math.min(end, goneSince ??= Date.now() + 2000)) throw e;
         if (!verify) { verify = true; continue; }
       }
-      if (Date.now() > end) throw new Error(`${target}: ${reason} (waited ${opts.timeoutMs ?? this.actionTimeout} ms)`);
-      await sleep(reason === "still moving" ? 0 : 50);
+      if (Date.now() > end) {
+        const code = reason.startsWith("covered by") ? "covered" : reason === "disabled" ? "disabled" : "not_found";
+        throw new ActionError(code, `${target}: ${reason} (waited ${opts.timeoutMs ?? this.actionTimeout} ms)`);
+      }
+      await sleep(reason === "still moving" ? 0 : 40);
     }
   }
 
-  async click(target: string, opts: { button?: "left" | "right" | "middle"; count?: number; timeoutMs?: number; newTab?: boolean } = {}) {
+  async click(target: string, opts: { button?: "left" | "right" | "middle"; count?: number; timeoutMs?: number; newTab?: boolean; modifiers?: string[] } = {}) {
     const { id, x, y } = await this.actionable(target, { timeoutMs: opts.timeoutMs });
     const button = opts.button ?? "left";
     const clickCount = opts.count ?? 1;
     const before = Date.now();
+    const dialogsBefore = this.dialogs.length;
+    this.activePopups = [];
     const tabsBefore = this.tabs.size;
-    // Ctrl-click is not reliable for every scheme (file:, buttons that open popups). For a real
-    // link, open the href as a target directly; otherwise fall back to a modified click.
     if (opts.newTab) {
       const href = await this.callOn(id, "function(){ const a = this.closest && this.closest('a'); return a ? a.href : ''; }").catch(() => "");
       if (typeof href === "string" && href && !href.startsWith("javascript:")) {
+        this.assertUrlAllowed(href);
         const { targetId } = await this.cdp.send("Target.createTarget", { url: href });
         this.current = await this.attach(targetId);
         await this.pageReady(Date.now());
+        this.recordReceipt(before, dialogsBefore);
         return;
       }
     }
-    // Ctrl-click (Meta on macOS) asks the page/browser to open the link in a new tab.
-    const modifiers = opts.newTab ? (process.platform === "darwin" ? 4 : 2) : 0;
-    await this.sendInput("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, modifiers });
+    let modifiers = this.heldModifiers | (opts.newTab ? (process.platform === "darwin" ? 4 : 2) : 0);
+    for (const m of opts.modifiers ?? []) modifiers |= modifierBit(m);
+    const buttons = button === "left" ? 1 : button === "right" ? 2 : 4;
+    // Pipeline mouse events in strict FIFO order on the same CDP session so mouseMoved does not stall a full 16ms compositor frame.
+    const events: Promise<unknown>[] = [
+      this.sendInput("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, modifiers }),
+    ];
     for (let i = 1; i <= clickCount; i++) {
-      await this.sendInput("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, clickCount: i, modifiers });
-      await this.sendInput("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, clickCount: i, modifiers });
+      events.push(
+        this.sendInput("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, buttons, clickCount: i, modifiers }),
+        this.sendInput("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, buttons: 0, clickCount: i, modifiers }),
+      );
     }
+    await Promise.all(events);
     await this.settle(before);
     if (opts.newTab) {
       for (let i = 0; i < 40 && this.tabs.size <= tabsBefore; i++) await sleep(50);
     }
+    this.recordReceipt(before, dialogsBefore);
+  }
+
+  private recordReceipt(since: number, dialogsBefore: number) {
+    const tab = this.tab();
+    const list = [...this.tabs.values()];
+    this.lastReceipt = {
+      popups: this.activePopups.map((p) => ({ index: list.indexOf(p), url: p.url, title: p.title })),
+      dialogs: this.dialogs.slice(dialogsBefore),
+      navigated: tab.navAt >= since,
+    };
+    this.activePopups = [];
   }
 
   /**
-   * After an action: if it started a main-frame navigation (now or within the quiet window), wait for the new
-   * document's DOMContentLoaded plus a short quiet window; otherwise wait until the action's own traffic settles.
-   * An action that causes nothing returns after one 10 ms tick: navigations an input starts are reported before the input command returns.
+   * Event-driven post-action settle: catches navigation immediately when started, waits for
+   * DOMContentLoaded + pageReady; otherwise settles any DOM traffic started since the action
+   * without burning a fixed 10ms polling sleep on inert clicks.
    */
   async settle(since: number) {
     const tab = this.tab();
     const end = Date.now() + 3000;
+    // Brief event-driven grace (2 ms) so async click handlers that trigger navigation/fetch register.
+    if (tab.navAt < since && this.activeInflightCount(tab, since) === 0 && tab.lastNet < since) {
+      await this.waitTab(tab, () => tab.navAt >= since || this.activeInflightCount(tab, since) > 0 || tab.lastNet >= since, 2);
+    }
     while (Date.now() < end) {
-      await sleep(10);
       if (tab.navAt >= since) {
-        const navEnd = Date.now() + 15_000;
-        while (tab.loadAt < tab.navAt && Date.now() < navEnd) await sleep(10);
-        tab.refs = newRefTable(); tab.last = undefined;
-        await this.pageReady(tab.navAt);
+        const navAt = tab.navAt;
+        await this.waitTab(tab, () => tab.loadAt >= navAt, 15_000);
+        tab.refs = newRefTable(); tab.last = undefined; tab.cache = undefined;
+        await this.pageReady(navAt);
         return;
       }
       const now = Date.now();
-      let active = 0;
-      for (const [, t] of tab.inflight) if (t >= since && now - t < STALE_MS) active++;
+      const active = this.activeInflightCount(tab, since);
       const last = Math.max(since, tab.lastNet);
-      if (active === 0 && now - last >= (tab.lastNet >= since ? 150 : 0)) return;
+      const quietTarget = tab.lastNet >= since ? 120 : 0;
+      if (active === 0 && now - last >= quietTarget) return;
+      const waitMs = active === 0 ? Math.max(1, quietTarget - (now - last)) : Math.min(STALE_MS, end - now);
+      await this.waitTab(tab, () => tab.navAt >= since || (active > 0 && this.activeInflightCount(tab, since) === 0), waitMs);
     }
   }
 
   async fill(target: string, text: string, attempt = 0): Promise<unknown> {
     const before = Date.now();
     const { id } = await this.actionable(target, { hitTest: false });
-    const kind = await this.callOn(id, `function(){
+    const SPECIAL_TYPES = new Set(["date", "time", "datetime-local", "month", "week", "color", "range"]);
+    const prep = await this.callOn(id, `function(val, specialTypes){
       const el = this;
-      if (el.tagName === 'SELECT') return 'select';
+      if (el.disabled || el.closest('[aria-disabled="true"],fieldset[disabled]')) return { err: 'disabled', msg: 'element is disabled' };
+      if (el.tagName === 'SELECT') return { kind: 'select' };
+      const role = (el.getAttribute('role') || '').toLowerCase();
+      const isTextControl = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
+      const isEditable = isTextControl || el.isContentEditable || role === 'textbox' || role === 'searchbox' || role === 'combobox';
+      if (!isEditable) return { err: 'not_editable', msg: 'element <' + el.tagName.toLowerCase() + '> is not editable' };
+      if (isTextControl && el.readOnly) return { err: 'read_only', msg: 'element is read-only' };
+      if (el.tagName === 'INPUT' && ['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'hidden'].includes((el.type || '').toLowerCase())) {
+        return { err: 'not_editable', msg: 'input type="' + el.type + '" cannot be filled' };
+      }
       el.focus();
-      if ('value' in el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
+      if (el.tagName === 'INPUT' && specialTypes.includes((el.type || '').toLowerCase())) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(el, val);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        if (val && el.value === '' && el.type !== 'range') return { err: 'malformed_value', msg: 'invalid value ' + JSON.stringify(val) + ' for input type="' + el.type + '"' };
+        return { kind: 'special', actual: el.value };
+      }
+      if (isTextControl) {
         el.select?.();
         const proto = el.tagName === 'INPUT' ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
         Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, '');
         el.dispatchEvent(new Event('input', { bubbles: true }));
-        return 'input';
+        return { kind: 'input' };
       }
-      if (el.isContentEditable) { document.execCommand('selectAll'); document.execCommand('delete'); return 'editable'; }
-      return 'other';
-    }`);
-    if (kind === "select") return this.select(target, [text]);
+      if (el.isContentEditable) { document.execCommand('selectAll'); document.execCommand('delete'); return { kind: 'editable' }; }
+      return { kind: 'aria' };
+    }`, [text, [...SPECIAL_TYPES]]);
+
+    if (prep?.err) throw new ActionError(prep.err, `${target}: ${prep.msg}`);
+    if (prep?.kind === "select") return this.select(target, [text]);
+    if (prep?.kind === "special") return;
+
+    // Some frameworks (e.g. Wikipedia Codex search) replace the input element synchronously or on microtask upon focus().
+    if (prep?.kind === "input") {
+      const stillAlive = await this.callOn(id, "function(){ return this.isConnected && document.activeElement === this; }").catch(() => false);
+      if (!stillAlive && attempt < 2) {
+        await sleep(30);
+        return this.fill(target, text, attempt + 1);
+      }
+    }
+
     if (text) await this.send("Input.insertText", { text });
     await this.callOn(id, `function(){ this.dispatchEvent(new Event('change', { bubbles: true })); }`).catch(() => {});
-    await this.networkIdle(150, 1500, before);
+    if (this.activeInflightCount(this.tab(), before) > 0) {
+      await this.networkIdle(120, 1200, before);
+    }
     // Hydrating pages may swap the input for a new one right after we typed: verify, and refill the (healed) ref once.
-    if (kind === "input" && attempt < 2) {
-      const ok = await this.callOn(id, "function(v){ return this.isConnected && this.value === v; }", [text]).catch(() => false);
-      if (!ok) {
+    if (prep?.kind === "input" && attempt < 2) {
+      const check = await this.callOn(id, "function(v){ return { connected: this.isConnected, value: this.value, activeVal: document.activeElement && 'value' in document.activeElement ? document.activeElement.value : null }; }", [text]).catch(() => null);
+      if (!check || !check.connected || check.value !== text) {
+        // If focus moved to the hydrated replacement and it already holds the exact text, done!
+        if (check?.activeVal === text) return;
         await sleep(50);
-        // If the healed field already carries the text (frameworks copy it over), leave it.
         const healed = await this.resolve(target).catch(() => null);
         if (healed && await this.callOn(healed, "function(v){ return this.value === v; }", [text]).catch(() => false)) return;
         return this.fill(target, text, attempt + 1);
@@ -994,58 +1460,171 @@ export class Browser {
   }
 
   /**
-   * Press Enter in a field, as a user submitting it. Widgets sometimes swallow that Enter (autocomplete menus):
-   * if nothing navigated within 500 ms and the field sits in a real <form action>, submit that form.
+   * Press Enter in a field, as a user submitting it. Widgets sometimes swallow Enter (autocomplete menus,
+   * e.g. Wikipedia Codex combobox): if nothing navigated within 350 ms, submit the enclosing form via
+   * requestSubmit() or click its submit button.
    */
   async submit(target: string) {
     const tab = this.tab();
     const before = Date.now();
     await this.press("Enter");
     if (tab.navAt >= before) return;
-    const end = Date.now() + 500;
-    while (Date.now() < end && tab.navAt < before) await sleep(20);
+    await this.waitTab(tab, () => tab.navAt >= before, 350);
     if (tab.navAt >= before) { await this.settle(before); return; }
+    // Fallback: locate either the target or the currently focused input (for hydration-swapped inputs).
     const el = await this.resolve(target).catch(() => null);
-    const sent = el && await this.callOn(el, "function(){ const f = this.form; if (!f || !f.getAttribute('action')) return false; f.requestSubmit(); return true; }").catch(() => false);
-    if (sent) await this.settle(before);
+    let submitted = false;
+    if (el) {
+      submitted = !!(await this.callOn(el, `function(){
+        const f = this.form || this.closest?.('form');
+        if (!f) return false;
+        if (typeof f.requestSubmit === 'function') { f.requestSubmit(); return true; }
+        f.submit();
+        return true;
+      }`).catch(() => false));
+    }
+    if (!submitted) {
+      submitted = !!(await this.evaluate(`(() => {
+        const ae = document.activeElement;
+        const f = ae && (ae.form || ae.closest?.('form'));
+        if (!f) return false;
+        const btn = f.querySelector('button[type="submit"], input[type="submit"], button:not([type])');
+        if (btn) { btn.click(); return true; }
+        if (typeof f.requestSubmit === 'function') { f.requestSubmit(); return true; }
+        f.submit();
+        return true;
+      })()`).catch(() => false));
+    }
+    if (submitted) {
+      await this.waitTab(tab, () => tab.navAt >= before, 1500);
+      await this.settle(before);
+    }
   }
 
   async type(text: string, target?: string) {
-    if (target) { const id = await this.resolve(target); await this.callOn(id, "function(){ this.focus(); }"); }
+    if (target) {
+      const id = await this.resolve(target);
+      const err = await this.callOn(id, `function(){
+        if (this.disabled) return 'disabled';
+        if (this.readOnly) return 'read_only';
+        this.focus();
+        return null;
+      }`);
+      if (err) throw new ActionError(err, `${target}: element is ${err.replace("_", " ")}`);
+    }
     await this.send("Input.insertText", { text });
   }
 
-  async select(target: string, values: string[]) {
+  async keyboardPaste(text: string) {
+    const handled = await this.evaluate(`((txt) => {
+      const el = document.activeElement;
+      if (!el) return false;
+      try {
+        const dt = new DataTransfer();
+        dt.setData('text/plain', txt);
+        const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+        const notCanceled = el.dispatchEvent(ev);
+        if (!notCanceled) return true;
+      } catch {}
+      return false;
+    })(${JSON.stringify(text)})`).catch(() => false);
+    if (!handled) await this.send("Input.insertText", { text });
+  }
+
+  async select(target: string, values: string[], opts: { by?: "value" | "label" | "index" } = {}) {
     const id = await this.resolve(target);
-    const picked = await this.callOn(id, `function(vals){
-      if (this.tagName !== 'SELECT') throw new Error('not a <select>');
+    const res: any = await this.callOn(id, `function(vals, by){
+      if (this.tagName !== 'SELECT') return { err: 'not_editable', msg: 'element is not a <select>' };
+      if (this.disabled || this.closest('[aria-disabled="true"],fieldset[disabled]')) return { err: 'disabled', msg: 'select is disabled' };
+      if (vals.length > 1 && !this.multiple) return { err: 'not_multiple', msg: '<select> does not allow multiple selection' };
+      const norm = (s) => String(s ?? '').replace(/[\\u00a0\\s]+/g, ' ').trim();
+      const opts = [...this.options];
+      const matched = new Set();
+      for (const raw of vals) {
+        const want = norm(raw);
+        let hits = [];
+        if (by === 'index') {
+          const idx = Number(raw);
+          if (Number.isInteger(idx) && idx >= 0 && idx < opts.length) hits = [opts[idx]];
+        } else if (by === 'value') {
+          hits = opts.filter(o => o.value === raw);
+        } else if (by === 'label') {
+          hits = opts.filter(o => norm(o.label) === want || norm(o.text) === want);
+        } else {
+          hits = opts.filter(o => o.value === raw || norm(o.label) === want || norm(o.text) === want);
+        }
+        if (!hits.length) return { err: 'option_not_found', msg: 'no option matches ' + JSON.stringify(raw) };
+        if (by && hits.length > 1) return { err: 'ambiguous', msg: 'multiple options match ' + JSON.stringify(raw) };
+        matched.add(hits[0]);
+      }
       const out = [];
-      for (const o of this.options) { const hit = vals.includes(o.value) || vals.includes(o.label) || vals.includes(o.text.trim()); o.selected = hit; if (hit) out.push(o.label); }
-      this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true }));
-      return out;
-    }`, [values]);
-    if (!picked?.length) throw new Error(`no option matches ${JSON.stringify(values)}`);
-    return picked;
+      for (const o of opts) { const hit = matched.has(o); o.selected = hit; if (hit) out.push(o.label || o.text.trim()); }
+      this.dispatchEvent(new Event('input', { bubbles: true }));
+      this.dispatchEvent(new Event('change', { bubbles: true }));
+      return { picked: out };
+    }`, [values, opts.by ?? null]);
+    if (res?.err) throw new ActionError(res.err, res.msg);
+    if (!res?.picked?.length) throw new ActionError("option_not_found", `no option matches ${JSON.stringify(values)}`);
+    return res.picked as string[];
+  }
+
+  private keyBase(combo: string, extraModifiers = 0) {
+    const parts = combo.split("+");
+    const keyName = parts.pop()!;
+    const comboMods = parts.reduce((m, p) => m | modifierBit(p), 0);
+    const modifiers = comboMods | this.heldModifiers | extraModifiers;
+    const def = resolveKey(keyName);
+    if (!def) throw new Error(`unknown key: ${keyName}`);
+    const hasNonShift = !!(modifiers & ~8);
+    let key = def.key;
+    let text = hasNonShift ? undefined : def.text;
+    if (!hasNonShift && (modifiers & 8) && def.shiftKey) {
+      key = def.shiftKey;
+      text = def.shiftKey;
+    }
+    const base: Record<string, unknown> = {
+      key, code: def.code, windowsVirtualKeyCode: def.keyCode, modifiers,
+    };
+    return { base, text, comboMods, keyName };
   }
 
   async press(combo: string) {
-    const parts = combo.split("+");
-    const keyName = parts.pop()!;
-    const modifiers = parts.reduce((m, p) => m | modifierBit(p), 0);
-    const def = KEYS[keyName] ?? (keyName.length === 1 ? { key: keyName, code: `Key${keyName.toUpperCase()}`, keyCode: keyName.toUpperCase().charCodeAt(0), text: keyName } : undefined);
-    if (!def) throw new Error(`unknown key: ${keyName}`);
+    const { base, text, comboMods } = this.keyBase(combo);
     const before = Date.now();
-    const base = { key: def.key, code: def.code, windowsVirtualKeyCode: def.keyCode, modifiers };
-    let text = modifiers & ~8 ? undefined : def.text; // no text when Ctrl/Alt/Meta held
-    if (text && modifiers & 8 && keyName.length === 1 && /[a-z]/.test(keyName)) text = keyName.toUpperCase();
-    await this.sendInput("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", ...base, text, unmodifiedText: text });
-    await this.sendInput("Input.dispatchKeyEvent", { type: "keyUp", ...base });
+    // Press any chord modifiers that are not already held.
+    const toHold = [1, 2, 4, 8].filter((b) => (comboMods & b) && !(this.heldModifiers & b));
+    const events: Promise<unknown>[] = [];
+    for (const bit of toHold) {
+      const mName = modifierKeyName(bit);
+      if (mName) {
+        const md = resolveKey(mName)!;
+        events.push(this.sendInput("Input.dispatchKeyEvent", {
+          type: "rawKeyDown", key: md.key, code: md.code, windowsVirtualKeyCode: md.keyCode,
+          modifiers: this.heldModifiers | bit,
+        }));
+      }
+    }
+    events.push(
+      this.sendInput("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", ...base, text, unmodifiedText: text }),
+      this.sendInput("Input.dispatchKeyEvent", { type: "keyUp", ...base }),
+    );
+    for (const bit of toHold.reverse()) {
+      const mName = modifierKeyName(bit);
+      if (mName) {
+        const md = resolveKey(mName)!;
+        events.push(this.sendInput("Input.dispatchKeyEvent", {
+          type: "keyUp", key: md.key, code: md.code, windowsVirtualKeyCode: md.keyCode,
+          modifiers: this.heldModifiers,
+        }));
+      }
+    }
+    await Promise.all(events);
     await this.settle(before);
   }
 
   async hover(target: string) {
     const { x, y } = await this.actionable(target, { enabled: false });
-    await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, modifiers: this.heldModifiers });
   }
 
   async scroll(dir: string, amount = 600, target?: string) {
@@ -1054,13 +1633,38 @@ export class Browser {
     const dy = dir === "up" ? -amount : dir === "down" ? amount : 0;
     const dx = dir === "left" ? -amount : dir === "right" ? amount : 0;
     await this.send("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: dx, deltaY: dy });
-    await sleep(150);
+    await sleep(120);
   }
 
-  async screenshot(opts: { fullPage?: boolean; target?: string; format?: "png" | "jpeg"; quality?: number; ifChanged?: boolean } = {}): Promise<Buffer | null> {
+  /** Compare two base64 images via an offscreen 64x64 canvas inside Chrome (zero external deps). Returns diff ratio 0..1. */
+  private async imageDiffRatio(prevDataUrl: string, nextDataUrl: string): Promise<number> {
+    const ratio = await this.evaluate(`(async () => {
+      const load = (src) => new Promise((res, rej) => { const img = new Image(); img.onload = () => res(img); img.onerror = rej; img.src = src; });
+      const [a, b] = await Promise.all([load(${JSON.stringify(prevDataUrl)}), load(${JSON.stringify(nextDataUrl)})]);
+      const W = 64, H = 64;
+      const c = document.createElement('canvas'); c.width = W; c.height = H;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(a, 0, 0, W, H);
+      const d1 = ctx.getImageData(0, 0, W, H).data;
+      ctx.clearRect(0, 0, W, H);
+      ctx.drawImage(b, 0, 0, W, H);
+      const d2 = ctx.getImageData(0, 0, W, H).data;
+      let diff = 0;
+      for (let i = 0; i < d1.length; i += 4) {
+        const delta = (Math.abs(d1[i] - d2[i]) + Math.abs(d1[i + 1] - d2[i + 1]) + Math.abs(d1[i + 2] - d2[i + 2])) / (3 * 255);
+        if (delta > 0.03) diff++;
+      }
+      return diff / (W * H);
+    })()`).catch(() => 1);
+    return typeof ratio === "number" && Number.isFinite(ratio) ? ratio : 1;
+  }
+
+  async screenshot(opts: { fullPage?: boolean; target?: string; format?: "png" | "jpeg"; quality?: number; ifChanged?: boolean; threshold?: number } = {}): Promise<Buffer | null> {
     const tab = this.tab();
-    const params: any = { format: opts.format ?? "png", captureBeyondViewport: !!opts.fullPage };
-    if (opts.format === "jpeg") params.quality = opts.quality ?? 70;
+    await this.ensureLive(tab);
+    const fmt = opts.format ?? "png";
+    const params: any = { format: fmt, captureBeyondViewport: !!opts.fullPage };
+    if (fmt === "jpeg") params.quality = opts.quality ?? 70;
     if (opts.target) {
       const id = await this.resolve(opts.target);
       await this.scrollIntoView(id);
@@ -1078,7 +1682,13 @@ export class Browser {
     if (opts.ifChanged) {
       const hash = createHash("sha256").update(buf).digest("hex");
       if (hash === tab.lastShotHash) return null;
+      const dataUrl = `data:image/${fmt};base64,${data}`;
+      if (opts.threshold && opts.threshold > 0 && tab.lastShotDataUrl) {
+        const diffRatio = await this.imageDiffRatio(tab.lastShotDataUrl, dataUrl);
+        if (diffRatio < opts.threshold) return null;
+      }
       tab.lastShotHash = hash;
+      tab.lastShotDataUrl = dataUrl;
     }
     return buf;
   }
@@ -1092,34 +1702,333 @@ export class Browser {
     return s.length > max ? s.slice(0, max) + `\n… (${s.length - max} more chars)` : s;
   }
 
+  // ---- in-page fetch (inherits live cookies, auth, service worker) --------
+
+  async pageFetch(url: string, opts: { method?: string; headers?: Record<string, string>; body?: string; timeoutMs?: number; saveAs?: string } = {}) {
+    const timeout = opts.timeoutMs ?? 15_000;
+    const binary = !!opts.saveAs;
+    const r = await this.evaluate(`(async () => {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), ${timeout});
+      try {
+        const res = await fetch(${JSON.stringify(url)}, {
+          method: ${JSON.stringify(opts.method ?? "GET")},
+          headers: ${JSON.stringify(opts.headers ?? {})},
+          ${opts.body !== undefined ? `body: ${JSON.stringify(opts.body)},` : ""}
+          credentials: 'include',
+          signal: ac.signal,
+        });
+        const headers = Object.fromEntries(res.headers.entries());
+        if (${binary}) {
+          const buf = new Uint8Array(await res.arrayBuffer());
+          let bin = '';
+          for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+          return { ok: res.ok, status: res.status, statusText: res.statusText, url: res.url, headers, base64: btoa(bin) };
+        }
+        const body = await res.text();
+        return { ok: res.ok, status: res.status, statusText: res.statusText, url: res.url, headers, body };
+      } finally { clearTimeout(timer); }
+    })()`);
+    if (opts.saveAs && r?.base64 !== undefined) {
+      writeFileSync(opts.saveAs, Buffer.from(r.base64, "base64"));
+      return { ok: r.ok, status: r.status, statusText: r.statusText, url: r.url, headers: r.headers, savedAs: opts.saveAs };
+    }
+    return r;
+  }
+
+  // ---- isolated render for watch 2.0 (zero tab/cookie pollution & leak-free) ---
+
+  /**
+   * Render a URL inside an isolated BrowserContext with optional cookies/storage/headers,
+   * wait conditions, auth-expiry detection, live DOM extraction, network API capture, or visual screenshot.
+   */
+  async renderInContext(opts: IsolatedRenderOptions): Promise<IsolatedRenderResult> {
+    this.assertUrlAllowed(opts.url);
+    const timeoutMs = opts.timeoutMs ?? 25_000;
+    const { browserContextId } = await this.cdp.send<{ browserContextId: string }>("Target.createBrowserContext", { disposeOnDetach: true });
+    let targetId = "";
+    let sessionId = "";
+    const unsubs: (() => void)[] = [];
+    try {
+      const created = await this.cdp.send<{ targetId: string }>("Target.createTarget", { url: "about:blank", browserContextId });
+      targetId = created.targetId;
+      const attached = await this.cdp.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
+      sessionId = attached.sessionId;
+      const send = <T = any>(m: string, p: object = {}) => this.cdp.send<T>(m, p, sessionId);
+
+      await Promise.all([
+        send("Page.enable"),
+        send("Runtime.enable"),
+        send("Network.enable"),
+        send("DOM.enable"),
+        send("Page.setLifecycleEventsEnabled", { enabled: true }),
+      ]);
+      if (opts.headers && Object.keys(opts.headers).length) {
+        await send("Network.setExtraHTTPHeaders", { headers: opts.headers });
+      }
+      if (opts.cookies?.length) {
+        const cookies = opts.cookies.map(({ size, session, ...c }: any) => (session || c.expires < 0 ? { ...c, expires: undefined } : c));
+        await send("Network.setCookies", { cookies }).catch(() => {});
+      }
+      // Inject saved origin storage once per matching origin on document creation inside this throwaway context.
+      const pendingOrigins = new Map<string, SavedOriginStorage>();
+      for (const o of opts.origins ?? []) if (o.origin && o.origin !== "null") pendingOrigins.set(o.origin, o);
+      if (pendingOrigins.size) {
+        const mapJson = JSON.stringify(Object.fromEntries([...pendingOrigins.entries()].map(([k, v]) => [k, { local: v.local ?? {}, session: v.session ?? {} }])));
+        await send("Page.addScriptToEvaluateOnNewDocument", {
+          source: `(() => {
+            if (window.__mbWatchStorageApplied) return;
+            const m = ${mapJson};
+            const entry = m[location.origin];
+            if (!entry) return;
+            window.__mbWatchStorageApplied = true;
+            for (const [k, v] of Object.entries(entry.local)) try { localStorage.setItem(k, v); } catch {}
+            for (const [k, v] of Object.entries(entry.session)) try { sessionStorage.setItem(k, v); } catch {}
+          })()`,
+        }).catch(() => {});
+      }
+
+      let mainStatus: number | undefined;
+      let loadAt = 0;
+      let fullLoadAt = 0;
+      const inflight = new Map<string, number>();
+      let lastNet = Date.now();
+      let matchedNetReq: { id: string; url: string; method: string; status?: number } | undefined;
+      const waiters = new Set<() => void>();
+      const wake = () => { for (const fn of [...waiters]) fn(); };
+      const waitPred = (pred: () => boolean, ms: number) => {
+        if (pred()) return Promise.resolve(true);
+        return new Promise<boolean>((resolve) => {
+          let done = false;
+          const finish = (ok: boolean) => { if (done) return; done = true; clearTimeout(t); waiters.delete(chk); resolve(ok); };
+          const chk = () => { if (pred()) finish(true); };
+          waiters.add(chk);
+          const t = setTimeout(() => finish(pred()), Math.max(0, ms));
+        });
+      };
+
+      const on = (ev: string, fn: (p: any) => void) => unsubs.push(this.cdp.on(ev, (p, sid) => { if (sid === sessionId) fn(p); }));
+      on("Network.requestWillBeSent", (p) => {
+        if (DOM_TYPES.has(p.type)) { inflight.set(p.requestId, Date.now()); lastNet = Date.now(); }
+        if (opts.networkPattern && matchGlob(p.request.url, opts.networkPattern)) {
+          matchedNetReq = { id: p.requestId, url: p.request.url, method: p.request.method };
+        }
+      });
+      on("Network.responseReceived", (p) => {
+        if (p.type === "Document" && mainStatus === undefined) mainStatus = p.response.status;
+        if (matchedNetReq && p.requestId === matchedNetReq.id) matchedNetReq.status = p.response.status;
+        if (opts.networkPattern && !matchedNetReq && matchGlob(p.response.url, opts.networkPattern)) {
+          matchedNetReq = { id: p.requestId, url: p.response.url, method: "GET", status: p.response.status };
+        }
+      });
+      const finishNet = (p: any) => {
+        if (inflight.delete(p.requestId)) { lastNet = Date.now(); wake(); }
+        if (matchedNetReq && p.requestId === matchedNetReq.id) wake();
+      };
+      on("Network.loadingFinished", finishNet);
+      on("Network.loadingFailed", finishNet);
+      on("Page.lifecycleEvent", (p) => {
+        if (p.name === "DOMContentLoaded") { loadAt = Date.now(); wake(); }
+        else if (p.name === "load") { fullLoadAt = Date.now(); wake(); }
+      });
+
+      const waitQuiet = async (quietMs: number, maxMs: number) => {
+        const deadline = Date.now() + maxMs;
+        while (true) {
+          const now = Date.now();
+          if (now >= deadline) return;
+          if (inflight.size === 0) {
+            const left = quietMs - (now - lastNet);
+            if (left <= 0) return;
+            const woke = await waitPred(() => inflight.size > 0, Math.min(left, deadline - now));
+            if (!woke && inflight.size === 0) return;
+          } else {
+            await waitPred(() => inflight.size === 0, deadline - now);
+          }
+        }
+      };
+
+      const since = Date.now();
+      const nav = await send<any>("Page.navigate", { url: opts.url });
+      if (nav.errorText) throw new Error(`navigation failed: ${nav.errorText}`);
+      if (nav.loaderId) await waitPred(() => loadAt >= since, timeoutMs);
+      await waitPred(() => fullLoadAt >= since, Math.min(1000, timeoutMs));
+      await waitQuiet(150, Math.min(2000, timeoutMs));
+
+      const evalIn = async (expr: string) => {
+        const r: any = await send("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
+        if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
+        return r.result?.value;
+      };
+
+      // Early Auth-Expiry Guard (HTTP 401/403 or login redirect): fail fast BEFORE burning --wait-for timeout on a login page!
+      const earlyUrl = String(await evalIn("location.href").catch(() => opts.url));
+      if (mainStatus === 401 || mainStatus === 403) {
+        return { ok: false, authExpired: true, authReason: `HTTP ${mainStatus} unauthorized`, finalUrl: earlyUrl, status: mainStatus };
+      }
+      const ac = opts.authCheck;
+      if (ac?.urlPattern && !matchGlob(earlyUrl, ac.urlPattern)) {
+        return { ok: false, authExpired: true, authReason: `redirected to ${earlyUrl} (expected ${ac.urlPattern})`, finalUrl: earlyUrl, status: mainStatus };
+      }
+      if (ac?.loginUrlPattern && matchGlob(earlyUrl, ac.loginUrlPattern)) {
+        return { ok: false, authExpired: true, authReason: `redirected to login page: ${earlyUrl}`, finalUrl: earlyUrl, status: mainStatus };
+      }
+      if (!ac && (opts.cookies?.length || opts.origins?.length)) {
+        try {
+          const origPath = new URL(opts.url).pathname.toLowerCase();
+          const curPath = new URL(earlyUrl).pathname.toLowerCase();
+          if (origPath !== curPath && /\/(login|signin|sign-in|auth\/login|sso|oauth\/authorize)(\/|$)/i.test(curPath)) {
+            return { ok: false, authExpired: true, authReason: `redirected to login page (${earlyUrl})`, finalUrl: earlyUrl, status: mainStatus };
+          }
+        } catch { /* ignore */ }
+      }
+
+      // Optional --wait-for: css:<sel>, text:<str>, fn:<js>, or numeric ms
+      if (opts.waitFor) {
+        const wf = opts.waitFor.trim();
+        const deadline = Date.now() + Math.min(timeoutMs, 15_000);
+        if (/^\d+$/.test(wf)) {
+          await sleep(Number(wf));
+        } else if (wf.startsWith("css:")) {
+          const sel = wf.slice(4).trim();
+          while (Date.now() < deadline) {
+            const found = await evalIn(`(() => { ${DEEP_SHADOW_HELPER} const e = __mbDeepOne(document, ${JSON.stringify(sel)}); return !!e && (e.innerText || e.textContent || '').trim().length > 0; })()`).catch(() => false);
+            if (found) break;
+            await sleep(80);
+          }
+        } else if (wf.startsWith("text:")) {
+          const txt = wf.slice(5).trim();
+          while (Date.now() < deadline) {
+            const found = await evalIn(`!!(document.body && document.body.innerText.includes(${JSON.stringify(txt)}))`).catch(() => false);
+            if (found) break;
+            await sleep(80);
+          }
+        } else if (wf.startsWith("fn:")) {
+          const fnSrc = wf.slice(3).trim();
+          while (Date.now() < deadline) {
+            const found = await evalIn(`Boolean((() => (${fnSrc}))())`).catch(() => false);
+            if (found) break;
+            await sleep(80);
+          }
+        }
+      } else {
+        await waitQuiet(150, 1500);
+      }
+
+      const finalUrl = String(await evalIn("location.href").catch(() => earlyUrl));
+
+      // Post-render Auth Guard (for SPA client-side redirects or missing authenticated DOM markers)
+      if (ac) {
+        if (ac.urlPattern && !matchGlob(finalUrl, ac.urlPattern)) {
+          return { ok: false, authExpired: true, authReason: `redirected to ${finalUrl} (expected ${ac.urlPattern})`, finalUrl, status: mainStatus };
+        }
+        if (ac.loginUrlPattern && matchGlob(finalUrl, ac.loginUrlPattern)) {
+          return { ok: false, authExpired: true, authReason: `redirected to login page: ${finalUrl}`, finalUrl, status: mainStatus };
+        }
+        if (ac.selector) {
+          const present = await evalIn(`(() => { ${DEEP_SHADOW_HELPER} return !!__mbDeepOne(document, ${JSON.stringify(ac.selector)}); })()`).catch(() => false);
+          if (!present) return { ok: false, authExpired: true, authReason: `auth check selector missing: ${ac.selector}`, finalUrl, status: mainStatus };
+        }
+        if (ac.text) {
+          const present = await evalIn(`!!(document.body && document.body.innerText.includes(${JSON.stringify(ac.text)}))`).catch(() => false);
+          if (!present) return { ok: false, authExpired: true, authReason: `auth check text missing: "${ac.text}"`, finalUrl, status: mainStatus };
+        }
+      } else if (opts.cookies?.length || opts.origins?.length) {
+        try {
+          const origPath = new URL(opts.url).pathname.toLowerCase();
+          const curPath = new URL(finalUrl).pathname.toLowerCase();
+          if (origPath !== curPath && /\/(login|signin|sign-in|auth\/login|sso|oauth\/authorize)(\/|$)/i.test(curPath)) {
+            return { ok: false, authExpired: true, authReason: `redirected to login page (${finalUrl})`, finalUrl, status: mainStatus };
+          }
+        } catch { /* ignore */ }
+      }
+
+      // Optional user script inside rendered page before extraction
+      if (opts.script) {
+        const scriptOut = await evalIn(`(async () => { ${opts.script} })()`);
+        if (scriptOut !== undefined && opts.extractMode === "js") {
+          return { ok: true, finalUrl, status: mainStatus, value: typeof scriptOut === "string" ? scriptOut : JSON.stringify(scriptOut) };
+        }
+      }
+
+      const mode = opts.extractMode ?? "html";
+      if (mode === "network") {
+        if (!matchedNetReq) {
+          await waitPred(() => !!matchedNetReq && !inflight.has(matchedNetReq.id), 4000);
+        } else if (inflight.has(matchedNetReq.id)) {
+          await waitPred(() => !inflight.has(matchedNetReq!.id), 4000);
+        }
+        if (!matchedNetReq) throw new Error(`no network request matched ${opts.networkPattern}`);
+        const { body, base64Encoded } = await send<any>("Network.getResponseBody", { requestId: matchedNetReq.id });
+        const textBody = base64Encoded ? Buffer.from(body, "base64").toString("utf8") : String(body ?? "");
+        return {
+          ok: true, finalUrl, status: matchedNetReq.status ?? mainStatus,
+          networkUrl: matchedNetReq.url, networkMethod: matchedNetReq.method, networkBody: textBody,
+        };
+      }
+      if (mode === "css" && opts.selector) {
+        const text = await evalIn(`(() => {
+          ${DEEP_SHADOW_HELPER}
+          const els = __mbDeepAll(document, ${JSON.stringify(opts.selector)});
+          if (!els.length) return null;
+          return els.slice(0, 200).map(e => ('value' in e && (e.tagName === 'INPUT' || e.tagName === 'TEXTAREA' || e.tagName === 'SELECT') ? e.value : (e.innerText || e.textContent || '')).replace(/\\s+/g, ' ').trim()).filter(Boolean).join('\\n');
+        })()`);
+        if (text === null) throw new Error("the CSS selector matched nothing on the page");
+        return { ok: true, finalUrl, status: mainStatus, value: String(text) };
+      }
+      if (mode === "js" && opts.selector) {
+        const v = await evalIn(`(async () => (${opts.selector}))()`);
+        return { ok: true, finalUrl, status: mainStatus, value: v === undefined ? "" : typeof v === "string" ? v : JSON.stringify(v) };
+      }
+      if (mode === "snapshot") {
+        const snap = await takeSnapshot(this.cdp, sessionId, newRefTable(), { interactive: false }, new Map());
+        return { ok: true, finalUrl, status: mainStatus, value: snap.text };
+      }
+      if (mode === "visual") {
+        const shotParams: any = { format: "png" };
+        if (opts.selector) {
+          const box = await evalIn(`(() => {
+            ${DEEP_SHADOW_HELPER}
+            const el = __mbDeepOne(document, ${JSON.stringify(opts.selector)});
+            if (!el) return null;
+            el.scrollIntoView({ block: 'center', inline: 'center' });
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 ? { x: Math.max(0, r.left), y: Math.max(0, r.top), width: r.width, height: r.height, scale: 1 } : null;
+          })()`);
+          if (!box) throw new Error(`visual selector matched nothing visible: ${opts.selector}`);
+          shotParams.clip = box;
+        }
+        const { data } = await send<any>("Page.captureScreenshot", shotParams);
+        return { ok: true, finalUrl, status: mainStatus, screenshotBase64: data };
+      }
+      if (mode === "text") {
+        const html = String(await evalIn("document.documentElement ? document.documentElement.outerHTML : ''") ?? "");
+        const visible = String(await evalIn("document.body ? document.body.innerText : ''") ?? "");
+        return { ok: true, finalUrl, status: mainStatus, html, value: visible };
+      }
+      const html = String(await evalIn("document.documentElement ? document.documentElement.outerHTML : ''") ?? "");
+      return { ok: true, finalUrl, status: mainStatus, html };
+    } finally {
+      for (const off of unsubs) { try { off(); } catch { /* ignore */ } }
+      if (sessionId) this.cdp.rejectSession(sessionId);
+      if (targetId) await this.cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+      await this.cdp.send("Target.disposeBrowserContext", { browserContextId }).catch(() => {});
+    }
+  }
+
+  /**
+   * Render a URL in an isolated BrowserContext and return its outer HTML.
+   * Zero tab leaks, zero cookie bleed into the active browsing session.
+   */
+  async renderHtml(url: string): Promise<string> {
+    const r = await this.renderInContext({ url, extractMode: "html" });
+    return r.html ?? "";
+  }
+
   // ---- targeted queries -------------------------------------------------
 
   async getHtml(target: string) {
     return String(await this.callOn(await this.resolve(target), "function(){ return this.innerHTML ?? ''; }") ?? "");
-  }
-
-  /**
-   * Render a URL in a throwaway tab and return its outer HTML, then restore the previous tab.
-   * Used by `--render` watchers so a background check never steals the user's active tab.
-   */
-  async renderHtml(url: string): Promise<string> {
-    const previous = this.current;
-    const tab = await this.newTab();
-    try {
-      await this.goto(url);
-      await this.networkIdle(300, 3000).catch(() => {});
-      const html = await this.evaluate("document.documentElement ? document.documentElement.outerHTML : ''");
-      return String(html ?? "");
-    } finally {
-      if (this.tabs.has(tab.targetId)) {
-        this.current = tab;
-        await this.closeTab().catch(() => {});
-      }
-      if (previous && this.tabs.has(previous.targetId)) {
-        this.current = previous;
-        await this.cdp.send("Target.activateTarget", { targetId: previous.targetId }).catch(() => {});
-      }
-    }
   }
 
   async getValue(target: string) {
@@ -1132,7 +2041,7 @@ export class Browser {
   }
 
   async getCount(selector: string) {
-    return Number(await this.evaluate(`document.querySelectorAll(${JSON.stringify(selector)}).length`)) || 0;
+    return Number(await this.evaluate(`(() => { ${DEEP_SHADOW_HELPER} return __mbDeepAll(document, ${JSON.stringify(selector)}).length; })()`)) || 0;
   }
 
   async getBox(target: string) {
@@ -1163,16 +2072,23 @@ export class Browser {
   }
 
   async isChecked(target: string) {
-    return !!(await this.callOn(await this.resolve(target), "function(){ return !!this.checked; }"));
+    return !!(await this.callOn(await this.resolve(target), "function(){ return !!(this.checked || this.getAttribute('aria-checked') === 'true'); }"));
   }
 
   async setChecked(target: string, checked: boolean) {
     const { id } = await this.actionable(target, { hitTest: false });
-    const state = await this.callOn(id, "function(){ return { on: !!this.checked, type: (this.type || '').toLowerCase(), tag: this.tagName }; }") as any;
+    const state = await this.callOn(id, `function(){
+      const tag = this.tagName;
+      const type = (this.type || '').toLowerCase();
+      const role = (this.getAttribute('role') || '').toLowerCase();
+      const checkable = (tag === 'INPUT' && (type === 'checkbox' || type === 'radio')) || role === 'checkbox' || role === 'radio' || role === 'switch';
+      return { checkable, on: !!(this.checked || this.getAttribute('aria-checked') === 'true'), type, tag, role };
+    }`) as any;
+    if (!state.checkable) throw new ActionError("not_checkable", `${target}: element <${state.tag.toLowerCase()}> is not a checkbox, radio, or switch`);
     if (!checked && state.tag === "INPUT" && state.type === "radio" && state.on)
-      throw new Error("a radio button cannot be unchecked");
+      throw new ActionError("not_checkable", "a radio button cannot be unchecked");
     if (state.on !== checked) await this.click(target);
-    else await this.networkIdle(50, 200);
+    else if (this.activeInflightCount(this.tab()) > 0) await this.networkIdle(50, 200);
   }
 
   async focus(target: string) {
@@ -1191,8 +2107,27 @@ export class Browser {
 
   async upload(target: string, files: string[]) {
     const id = await this.resolve(target);
+    const isFileInput = await this.callOn(id, "function(){ return this.tagName === 'INPUT' && (this.type || '').toLowerCase() === 'file'; }").catch(() => false);
+    if (!isFileInput) throw new ActionError("not_editable", `${target}: target is not an <input type="file">`);
     await this.cdp.send("DOM.setFileInputFiles", { files, backendNodeId: id.bid }, id.sid);
     return files;
+  }
+
+  /** Intercept a dynamically created file chooser triggered by clicking a button. */
+  async chooseFiles(triggerTarget: string, files: string[], timeoutMs = 10_000) {
+    const sid = this.tab().sessionId;
+    await this.cdp.send("Page.setInterceptFileChooserDialog", { enabled: true }, sid);
+    try {
+      const waitChooser = this.cdp.waitFor("Page.fileChooserOpened", { sessionId: sid, timeoutMs });
+      await this.click(triggerTarget);
+      const ev = await waitChooser;
+      if (ev.backendNodeId) {
+        await this.cdp.send("DOM.setFileInputFiles", { files, backendNodeId: ev.backendNodeId }, sid);
+      }
+      return files;
+    } finally {
+      await this.cdp.send("Page.setInterceptFileChooserDialog", { enabled: false }, sid).catch(() => {});
+    }
   }
 
   async download(target: string, dir: string, timeoutMs = 30_000) {
@@ -1203,9 +2138,6 @@ export class Browser {
     let cleanup = () => {};
     const done = new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => { cleanup(); reject(new Error(`download did not finish in ${timeoutMs} ms`)); }, timeoutMs);
-      // Browser.downloadWillBegin is browser-wide; take the download this click started (the first
-      // event) and ignore another tab's. A frameId filter misses downloads that start in a child
-      // frame, which then fell back to the GUID instead of the suggested file name.
       const offBegin = this.cdp.on("Browser.downloadWillBegin", (p: any) => {
         if (guid && p.guid !== guid) return;
         guid = p.guid;
@@ -1239,12 +2171,12 @@ export class Browser {
     const a = await this.actionable(source);
     const b = await this.center(await this.resolve(target));
     const before = Date.now();
-    await this.sendInput("Input.dispatchMouseEvent", { type: "mouseMoved", x: a.x, y: a.y });
-    await this.sendInput("Input.dispatchMouseEvent", { type: "mousePressed", x: a.x, y: a.y, button: "left", buttons: 1, clickCount: 1 });
+    await this.sendInput("Input.dispatchMouseEvent", { type: "mouseMoved", x: a.x, y: a.y, modifiers: this.heldModifiers });
+    await this.sendInput("Input.dispatchMouseEvent", { type: "mousePressed", x: a.x, y: a.y, button: "left", buttons: 1, clickCount: 1, modifiers: this.heldModifiers });
     const steps = 8;
     for (let i = 1; i <= steps; i++)
-      await this.sendInput("Input.dispatchMouseEvent", { type: "mouseMoved", x: a.x + (b.x - a.x) * i / steps, y: a.y + (b.y - a.y) * i / steps, button: "left", buttons: 1 });
-    await this.sendInput("Input.dispatchMouseEvent", { type: "mouseReleased", x: b.x, y: b.y, button: "left", buttons: 0, clickCount: 1 });
+      await this.sendInput("Input.dispatchMouseEvent", { type: "mouseMoved", x: a.x + (b.x - a.x) * i / steps, y: a.y + (b.y - a.y) * i / steps, button: "left", buttons: 1, modifiers: this.heldModifiers });
+    await this.sendInput("Input.dispatchMouseEvent", { type: "mouseReleased", x: b.x, y: b.y, button: "left", buttons: 0, clickCount: 1, modifiers: this.heldModifiers });
     await this.settle(before);
   }
 
@@ -1252,51 +2184,51 @@ export class Browser {
   async typeKeys(text: string) {
     for (const ch of text) {
       if (ch === "\n") { await this.keyDown("Enter"); await this.keyUp("Enter"); continue; }
-      const code = ch === " " ? "Space" : /[a-zA-Z0-9]/.test(ch) ? (/[a-z]/.test(ch) ? `Key${ch.toUpperCase()}` : /[A-Z]/.test(ch) ? `Key${ch}` : `Digit${ch}`) : "";
-      const vk = ch.toUpperCase().charCodeAt(0);
-      await this.sendInput("Input.dispatchKeyEvent", { type: "keyDown", key: ch, text: ch, unmodifiedText: ch, code, windowsVirtualKeyCode: vk });
-      await this.sendInput("Input.dispatchKeyEvent", { type: "keyUp", key: ch, code, windowsVirtualKeyCode: vk });
+      const def = resolveKey(ch);
+      const code = def?.code ?? "";
+      const vk = def?.keyCode ?? ch.toUpperCase().charCodeAt(0);
+      await this.sendInput("Input.dispatchKeyEvent", { type: "keyDown", key: ch, text: ch, unmodifiedText: ch, code, windowsVirtualKeyCode: vk, modifiers: this.heldModifiers });
+      await this.sendInput("Input.dispatchKeyEvent", { type: "keyUp", key: ch, code, windowsVirtualKeyCode: vk, modifiers: this.heldModifiers });
     }
   }
 
-  private keyBase(combo: string) {
-    const parts = combo.split("+");
-    const keyName = parts.pop()!;
-    const modifiers = parts.reduce((m, p) => m | modifierBit(p), 0);
-    const def = KEYS[keyName] ?? (keyName.length === 1 ? { key: keyName, code: `Key${keyName.toUpperCase()}`, keyCode: keyName.toUpperCase().charCodeAt(0), text: keyName } : undefined);
-    if (!def) throw new Error(`unknown key: ${keyName}`);
-    let text = modifiers & ~8 ? undefined : def.text;
-    if (text && modifiers & 8 && keyName.length === 1 && /[a-z]/.test(keyName)) text = keyName.toUpperCase();
-    return { base: { key: def.key, code: def.code, windowsVirtualKeyCode: def.keyCode, modifiers }, text };
+  private modifierBitIfModifier(keyName: string): number {
+    try { return modifierBit(keyName.replace(/(Left|Right)$/i, "")); } catch { return 0; }
   }
 
   async keyDown(combo: string) {
-    const { base, text } = this.keyBase(combo);
-    await this.sendInput("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", ...base, text, unmodifiedText: text });
+    const { base, text, keyName } = this.keyBase(combo);
+    const bit = this.modifierBitIfModifier(keyName);
+    if (bit) this.heldModifiers |= bit;
+    await this.sendInput("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", ...base, modifiers: (base.modifiers as number) | this.heldModifiers, text, unmodifiedText: text });
   }
 
   async keyUp(combo: string) {
-    const { base } = this.keyBase(combo);
-    await this.sendInput("Input.dispatchKeyEvent", { type: "keyUp", ...base });
+    const { base, keyName } = this.keyBase(combo);
+    const bit = this.modifierBitIfModifier(keyName);
+    if (bit) this.heldModifiers &= ~bit;
+    await this.sendInput("Input.dispatchKeyEvent", { type: "keyUp", ...base, modifiers: this.heldModifiers });
   }
 
   async mouseMove(x: number, y: number) {
     this.mouseAt = { x, y };
-    await this.sendInput("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    await this.sendInput("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, modifiers: this.heldModifiers });
   }
   async mouseDown(button: "left" | "right" | "middle" = "left") {
-    await this.sendInput("Input.dispatchMouseEvent", { type: "mousePressed", ...this.mouseAt, button, buttons: 1, clickCount: 1 });
+    const buttons = button === "left" ? 1 : button === "right" ? 2 : 4;
+    await this.sendInput("Input.dispatchMouseEvent", { type: "mousePressed", ...this.mouseAt, button, buttons, clickCount: 1, modifiers: this.heldModifiers });
   }
   async mouseUp(button: "left" | "right" | "middle" = "left") {
-    await this.sendInput("Input.dispatchMouseEvent", { type: "mouseReleased", ...this.mouseAt, button, buttons: 0, clickCount: 1 });
+    await this.sendInput("Input.dispatchMouseEvent", { type: "mouseReleased", ...this.mouseAt, button, buttons: 0, clickCount: 1, modifiers: this.heldModifiers });
   }
   async mouseWheel(deltaX: number, deltaY: number) {
-    await this.sendInput("Input.dispatchMouseEvent", { type: "mouseWheel", ...this.mouseAt, deltaX, deltaY });
+    await this.sendInput("Input.dispatchMouseEvent", { type: "mouseWheel", ...this.mouseAt, deltaX, deltaY, modifiers: this.heldModifiers });
   }
 
   // ---- emulation, cookies, storage, network ------------------------------
 
   async setViewport(width: number, height: number, scale = 1, mobile = false) {
+    this.tab().viewport = { width, height };
     await this.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: scale, mobile });
   }
 
@@ -1350,7 +2282,7 @@ export class Browser {
 
   async storage(kind: "local" | "session") {
     const obj = kind === "local" ? "localStorage" : "sessionStorage";
-    return await this.evaluate(`Object.fromEntries(Object.entries(${obj}))`) as Record<string, string>;
+    return await this.evaluate(`(() => { const o = Object.create(null); for (const [k, v] of Object.entries(${obj})) o[k] = v; return o; })()`) as Record<string, string>;
   }
 
   async setStorage(kind: "local" | "session", key: string, value: string) {
@@ -1370,7 +2302,6 @@ export class Browser {
 
   clearNetwork() { this.tab().requests.clear(); }
 
-  /** A compact HAR 1.2 export of the requests seen on this tab (no bodies). */
   networkHar() {
     const headers = (h?: Record<string, string>) => Object.entries(h ?? {}).map(([name, value]) => ({ name, value: String(value) }));
     const entries = [...this.tab().requests.values()].map((r) => ({
@@ -1428,7 +2359,6 @@ export class Browser {
     if (!stream) throw new Error("Chrome did not return a trace stream");
     const chunks: Buffer[] = [];
     while (true) {
-      // The stream is owned by the page session that started Tracing.
       const r: any = await this.send("IO.read", { handle: stream, size: 1 << 20 });
       chunks.push(Buffer.from(r.data, r.base64Encoded ? "base64" : "utf8"));
       if (r.eof) break;
@@ -1458,13 +2388,11 @@ export class Browser {
 
   // ---- screenshots ------------------------------------------------------
 
-  /** Viewport screenshot with numbered labels for every visible ref; returns the legend too. */
   async annotatedScreenshot(opts: { target?: string; format?: "png" | "jpeg"; quality?: number } = {}) {
     const tab = this.tab();
     const items: { ref: number; role: string; name: string; x: number; y: number }[] = [];
     for (const [ref, entry] of tab.refs.byRef) {
       const b = await this.quadBox(entry.el);
-      // Just above the top-left corner: a badge over the middle covers the control's own label.
       if (b) items.push({ ref, role: entry.role, name: entry.name, x: Math.max(2, b.x), y: Math.max(14, b.y) });
     }
     const capped = items.slice(0, 100);
@@ -1496,31 +2424,61 @@ export class Browser {
   async reload() { const b = Date.now(); await this.send("Page.reload", {}); await this.settle(b); }
 
   listTabs() {
-    return [...this.tabs.values()].map((t, i) => `${t === this.current ? "*" : " "} [${i}] ${t.title || "(untitled)"} — ${t.url}`).join("\n");
+    return [...this.tabs.values()].map((t, i) => {
+      const tags = [t.userOwned ? "(user)" : "", t.lifecycleState !== "live" ? `[${t.lifecycleState}]` : ""].filter(Boolean).join(" ");
+      return `${t === this.current ? "*" : " "} [${i}] ${t.title || "(untitled)"} — ${t.url}${tags ? ` ${tags}` : ""}`;
+    }).join("\n");
   }
+
   async switchTab(index: number) {
     const t = [...this.tabs.values()][index];
     if (!t) throw new Error(`no tab ${index}`);
     this.current = t;
+    await this.ensureLive(t);
     await this.cdp.send("Target.activateTarget", { targetId: t.targetId }).catch(() => {});
   }
-  async closeTab(index?: number) {
+
+  async tabKeep(mode: "live" | "throttled" | "frozen", index?: number) {
     const t = index === undefined ? this.current : [...this.tabs.values()][index];
     if (!t) throw new Error("no such tab");
-    await this.cdp.send("Target.closeTarget", { targetId: t.targetId });
+    if (mode === "frozen") {
+      await this.cdp.send("Page.setWebLifecycleState", { state: "frozen" }, t.sessionId);
+    } else {
+      await this.cdp.send("Page.setWebLifecycleState", { state: "active" }, t.sessionId).catch(() => {});
+    }
+    t.lifecycleState = mode;
+    return `ok tab [${[...this.tabs.values()].indexOf(t)}] keep=${mode}`;
+  }
+
+  async closeTab(index?: number, force = false) {
+    const t = index === undefined ? this.current : [...this.tabs.values()][index];
+    if (!t) throw new Error("no such tab");
+    if (t.userOwned && !force) {
+      throw new ActionError("user_tab_protected", "refusing to close a user-owned tab from an attached browser (pass --force to override)");
+    }
+    this.cleanupTab(t);
     this.tabs.delete(t.targetId);
+    await this.cdp.send("Target.closeTarget", { targetId: t.targetId });
     if (this.current === t) this.current = [...this.tabs.values()].at(-1);
     if (!this.current) await this.newTab();
   }
 
   async close() {
-    try { if (this.chrome?.proc) await this.cdp.send("Browser.close").catch(() => {}); } catch { /* ignore */ }
+    for (const tab of this.tabs.values()) {
+      if (tab.lifecycleState === "frozen") {
+        await this.cdp.send("Page.setWebLifecycleState", { state: "active" }, tab.sessionId).catch(() => {});
+      }
+      this.cleanupTab(tab);
+    }
+    this.tabs.clear();
+    try { if (this.chrome?.proc && !this.externalCdp) await this.cdp.send("Browser.close").catch(() => {}); } catch { /* ignore */ }
     this.cdp?.close();
     if (this.chrome?.proc && this.chrome.proc.exitCode === null) {
       await new Promise((r) => { const t = setTimeout(() => { killChrome(this.chrome!.proc!); r(null); }, 2000); this.chrome!.proc!.once("exit", () => { clearTimeout(t); r(null); }); });
     }
     this.chrome?.relay?.close();
     if (this.chrome?.ephemeral) cleanupProfile(this.chrome.userDataDir);
+    if (this.opts.ephemeralProfileDir) cleanupProfile(this.opts.ephemeralProfileDir);
   }
 }
 

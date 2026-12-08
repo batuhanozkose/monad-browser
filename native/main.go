@@ -1,9 +1,7 @@
-// mb: native thin client for monad-browser.
+// mb: native Go thin client for monad-browser (synced with C11 client and Node CLI v0.3).
 //
 // The hot path (a command for a running session daemon) is one unix-socket round trip with no
-// Node start-up. Anything else — starting the daemon, mcp, install-skill, sessions, help, Windows —
-// is handed to the Node CLI, which this binary finds next to itself (../../dist/cli.js) or via
-// MONAD_NODE_CLI.
+// Node start-up, forwarding TTY capabilities so the daemon returns semantic colored UI.
 package main
 
 import (
@@ -16,21 +14,41 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
 
-var launchFlags = map[string]bool{"cdp": true, "headful": true, "profile": true, "block": true, "chrome": true, "idle": true, "proxy": true}
+var boolLaunch = map[string]bool{
+	"headful": true, "ignore-https-errors": true, "no-auto-dialog": true,
+	"auto-connect": true, "capture-flow": true,
+}
 
-// Commands the daemon serves directly. Everything else goes to Node.
-var nodeOnly = map[string]bool{"": true, "help": true, "--help": true, "-h": true, "version": true, "--version": true, "mcp": true,
-	"install-skill": true, "sessions": true, "start": true}
+var valueLaunch = map[string]bool{
+	"cdp": true, "profile": true, "block": true, "chrome": true, "idle": true, "proxy": true,
+	"headers": true, "user-agent": true, "init-script": true, "download-path": true,
+	"color-scheme": true, "viewport": true, "extension": true, "args": true, "allowed-domains": true,
+}
+
+// Commands always handled locally by Node (no daemon round-trip).
+var nodeOnly = map[string]bool{
+	"": true, "help": true, "--help": true, "-h": true, "version": true, "--version": true,
+	"mcp": true, "install-skill": true, "sessions": true, "start": true,
+	"watch": true, "doctor": true, "skills": true, "profiles": true, "install": true,
+}
+
+type ttyInfo struct {
+	Color   bool `json:"color"`
+	Unicode bool `json:"unicode"`
+	Width   int  `json:"width"`
+}
 
 type response struct {
-	Ok    bool   `json:"ok"`
-	Out   string `json:"out"`
-	Error string `json:"error"`
+	Ok       bool   `json:"ok"`
+	Out      string `json:"out"`
+	Error    string `json:"error"`
+	Rendered bool   `json:"rendered"`
 }
 
 func stateDir() string {
@@ -57,10 +75,9 @@ func nodeCLI() string {
 			}
 		}
 	}
-	return "monad-browser" // on PATH
+	return "monad-browser"
 }
 
-// handOff replaces this process with the Node CLI (same args, same stdio).
 func handOff() {
 	cli := nodeCLI()
 	args := os.Args[1:]
@@ -94,6 +111,58 @@ func handOff() {
 	os.Exit(0)
 }
 
+func envTruthy(name string) bool {
+	v := os.Getenv(name)
+	return v != "" && v != "0" && strings.ToLower(v) != "false"
+}
+
+func wantsJson(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "--json" || strings.HasPrefix(a, "--json=") {
+			return true
+		}
+	}
+	return false
+}
+
+func detectTty() *ttyInfo {
+	fi, err := os.Stdout.Stat()
+	tty := err == nil && (fi.Mode()&os.ModeCharDevice) != 0
+	forced := envTruthy("FORCE_COLOR")
+	if !tty && !forced {
+		return nil
+	}
+	if os.Getenv("TERM") == "dumb" {
+		return nil
+	}
+	if (os.Getenv("CI") == "true" || os.Getenv("CI") == "1") && !forced {
+		return nil
+	}
+	color := os.Getenv("NO_COLOR") == "" && (tty || forced)
+	unicode := true
+	if envTruthy("MB_ASCII") || os.Getenv("MB_UNICODE") == "0" {
+		unicode = false
+	} else if os.Getenv("MB_UNICODE") == "1" {
+		unicode = true
+	}
+	width := 80
+	if w, err := strconv.Atoi(os.Getenv("MB_WIDTH")); err == nil && w > 0 {
+		width = w
+	} else if c, err := strconv.Atoi(os.Getenv("COLUMNS")); err == nil && c > 0 {
+		width = c
+	}
+	if width < 40 {
+		width = 40
+	}
+	if width > 120 {
+		width = 120
+	}
+	return &ttyInfo{Color: color, Unicode: unicode, Width: width}
+}
+
 func main() {
 	if runtime.GOOS == "windows" {
 		handOff()
@@ -103,10 +172,12 @@ func main() {
 	if session == "" {
 		session = "default"
 	}
-	// Global options come before the command; launch flags only matter when starting a daemon (Node's job).
-	for len(args) > 0 && strings.HasPrefix(args[0], "--") {
+	for len(args) > 0 && strings.HasPrefix(args[0], "--") && args[0] != "--" {
 		kv := strings.SplitN(args[0][2:], "=", 2)
 		k := kv[0]
+		if k == "config" {
+			handOff()
+		}
 		if k == "session" {
 			if len(kv) == 2 {
 				session, args = kv[1], args[1:]
@@ -117,8 +188,12 @@ func main() {
 			}
 			continue
 		}
-		if launchFlags[k] {
-			if k == "headful" || len(kv) == 2 {
+		if boolLaunch[k] {
+			args = args[1:]
+			continue
+		}
+		if valueLaunch[k] {
+			if len(kv) == 2 {
 				args = args[1:]
 			} else if len(args) > 1 {
 				args = args[2:]
@@ -135,6 +210,44 @@ func main() {
 	}
 	if nodeOnly[cmd] || (cmd == "stop" && len(args) > 1 && args[1] == "--all") {
 		handOff()
+	}
+	if cmd == "auth" {
+		sub := ""
+		if len(args) > 1 {
+			sub = args[1]
+		}
+		if sub != "login" && sub != "save-session" {
+			handOff()
+		}
+	}
+	if cmd == "flow" && len(args) > 1 {
+		if args[1] == "list" || args[1] == "show" || args[1] == "delete" || args[1] == "remove" {
+			handOff()
+		}
+	}
+	for _, a := range args[1:] {
+		if a == "--" {
+			break
+		}
+		if a == "--help" || a == "-h" {
+			handOff()
+		}
+	}
+	if cmd == "read" {
+		for i := 1; i < len(args); i++ {
+			if args[i] == "--" {
+				if i+1 < len(args) {
+					handOff()
+				}
+				break
+			}
+			if !strings.HasPrefix(args[i], "-") {
+				handOff()
+			}
+			if args[i] == "--filter" || args[i] == "--llms" || args[i] == "--timeout" || args[i] == "--auth" {
+				i++
+			}
+		}
 	}
 	if cmd == "run" {
 		stat, _ := os.Stdin.Stat()
@@ -155,7 +268,7 @@ func main() {
 			}
 			return
 		}
-		handOff() // no daemon yet: Node starts it and runs the command
+		handOff()
 	}
 	defer conn.Close()
 	timeout := 120 * time.Second
@@ -164,7 +277,13 @@ func main() {
 	}
 	conn.SetDeadline(time.Now().Add(timeout))
 	cwd, _ := os.Getwd()
-	req, _ := json.Marshal(map[string]any{"argv": args, "cwd": cwd})
+	payload := map[string]any{"argv": args, "cwd": cwd}
+	if !wantsJson(args) {
+		if t := detectTty(); t != nil {
+			payload["tty"] = t
+		}
+	}
+	req, _ := json.Marshal(payload)
 	if _, err := conn.Write(append(req, '\n')); err != nil {
 		handOff()
 	}
@@ -179,7 +298,14 @@ func main() {
 		os.Exit(1)
 	}
 	if !res.Ok {
-		os.Stderr.WriteString("error: " + res.Error + "\n")
+		if res.Rendered {
+			if !strings.HasSuffix(res.Error, "\n") {
+				res.Error += "\n"
+			}
+			os.Stderr.WriteString(res.Error)
+		} else {
+			os.Stderr.WriteString("error: " + res.Error + "\n")
+		}
 		os.Exit(1)
 	}
 	if res.Out != "" {

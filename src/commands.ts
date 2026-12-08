@@ -8,7 +8,16 @@ import { DEFAULT_MAX_LINES } from "./snapshot.js";
 import { runScript, RUN_HELP } from "./run.js";
 import { WATCH_HELP, WATCH_USAGE } from "./watch-usage.js";
 
-export type Ctx = { browser: Browser; cwd: string; signal?: AbortSignal };
+import type { FlowRecorder } from "./flow.js";
+import type { LiveServerHandle } from "./live.js";
+
+export type Ctx = {
+  browser: Browser;
+  cwd: string;
+  signal?: AbortSignal;
+  flow?: FlowRecorder;
+  live?: { get(): LiveServerHandle | undefined; set(h: LiveServerHandle | undefined): void };
+};
 type Flags = Record<string, string | boolean>;
 type Cmd = { usage: string; run: (ctx: Ctx, args: string[], flags: Flags) => Promise<string> };
 
@@ -35,7 +44,8 @@ const BOOL_FLAGS = new Set([
   "full", "interactive", "json", "no-snapshot", "snapshot", "headful", "diff", "submit", "cache",
   "annotate", "if-changed", "raw", "require-md", "outline", "abort", "landscape", "print-background",
   "mobile", "exact", "reduced-motion", "no-reduced-motion", "http-only", "secure", "clear", "new-tab",
-  "fix", "help", "all", "save", "load", "render", "notify", "watch-only",
+  "fix", "help", "all", "save", "load", "render", "watch-only", "viewport-only", "force",
+  "auto-connect", "capture-flow", "no-navigate", "password-stdin", "auto-reauth", "no-hints",
 ]);
 const SHORT: Record<string, string> = { i: "interactive", f: "full", s: "snapshot", d: "diff", b: "baseline" };
 
@@ -88,21 +98,26 @@ export const COMMANDS: Record<string, Cmd> = {
     },
   },
   snapshot: {
-    usage: "snapshot [-i] [-d] [--full] [--json] [--max-lines N] [--max-text N] [--cache] [--cache-ms N]   accessibility snapshot with @refs (-i: interactive only, -d: only what changed, --full: reset the diff baseline, --json: compact patch)",
+    usage: "snapshot [-i] [-d] [--full] [--json] [--viewport] [--selector CSS] [--root @ref] [--max-lines N] [--max-text N] [--cache] [--cache-ms N]   accessibility snapshot with @refs (-i: interactive only, -d: only what changed, --viewport: visible screen only, --selector/--root: subtree)",
     async run(ctx, _a, flags) {
       return ctx.browser.snapshot({
         interactive: !!flags.interactive, diff: !!flags.diff, full: !!flags.full, json: !!flags.json,
+        viewportOnly: !!flags.viewport || !!flags["viewport-only"],
+        selector: typeof flags.selector === "string" ? flags.selector : undefined,
+        rootRef: typeof flags.root === "string" ? flags.root : undefined,
+        hints: flags["no-hints"] ? false : true,
         maxLines: num(flags["max-lines"], DEFAULT_MAX_LINES), maxText: num(flags["max-text"], 80),
         cacheMs: flags.cache || flags["cache-ms"] !== undefined ? num(flags["cache-ms"], 500) : undefined,
       });
     },
   },
   click: {
-    usage: "click <@ref|selector> [--button right] [--count 2] [--new-tab] [-s]",
+    usage: "click <@ref|selector> [--button right] [--count 2] [--modifiers Shift,Control] [--new-tab] [-s]",
     async run(ctx, args, flags) {
       need(args, 1, this.usage, true);
-      await ctx.browser.click(args[0], { button: (flags.button as any) || "left", count: num(flags.count, 1), newTab: !!flags["new-tab"] });
-      const { url } = await ctx.browser.info();
+      const modifiers = typeof flags.modifiers === "string" ? flags.modifiers.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+      await ctx.browser.click(args[0], { button: (flags.button as any) || "left", count: num(flags.count, 1), newTab: !!flags["new-tab"], modifiers });
+      const url = flags.snapshot ? ctx.browser.fastInfo().url : (await ctx.browser.info()).url;
       return maybeSnap(ctx, flags, `ok clicked ${args[0]} — ${url}`);
     },
   },
@@ -129,15 +144,16 @@ export const COMMANDS: Record<string, Cmd> = {
     async run(ctx, args, flags) {
       need(args, 1, this.usage);
       await ctx.browser.press(args[0]);
-      const { url } = await ctx.browser.info();
+      const url = flags.snapshot ? ctx.browser.fastInfo().url : (await ctx.browser.info()).url;
       return maybeSnap(ctx, flags, `ok pressed ${args[0]} — ${url}`);
     },
   },
   select: {
-    usage: "select <@ref|selector> <value...>   choose <select> option(s) by value or label",
-    async run(ctx, args) {
+    usage: "select <@ref|selector> <value...> [--by value|label|index]   choose <select> option(s) by value, label or index",
+    async run(ctx, args, flags) {
       need(args, 2, this.usage, true);
-      const picked = await ctx.browser.select(args[0], args.slice(1));
+      const by = flags.by === "value" || flags.by === "label" || flags.by === "index" ? flags.by : undefined;
+      const picked = await ctx.browser.select(args[0], args.slice(1), { by });
       return `ok selected ${picked.join(", ")}`;
     },
   },
@@ -164,7 +180,7 @@ export const COMMANDS: Record<string, Cmd> = {
     async run(ctx, args, flags) { return ctx.browser.text(args[0], num(flags.max, 4000)); },
   },
   screenshot: {
-    usage: "screenshot [path] [--full] [--on @ref] [--jpeg] [--format png|jpeg] [--quality N] [--annotate] [--if-changed] [--dir D]",
+    usage: "screenshot [path] [--full] [--on @ref] [--jpeg] [--format png|jpeg] [--quality N] [--annotate] [--if-changed] [--threshold N] [--dir D]",
     async run(ctx, args, flags) {
       if (flags.annotate && flags["if-changed"]) throw new Error("--annotate and --if-changed cannot be combined");
       if (flags.on === true) throw new Error(`usage: ${this.usage}\n--on needs a target — ${TARGET_HINT}`);
@@ -184,7 +200,8 @@ export const COMMANDS: Record<string, Cmd> = {
         writeFileSync(out, shot.buffer);
         return `ok ${out} (${Math.round(shot.buffer.length / 1024)} KB)\n${shot.legend.join("\n")}`;
       }
-      const buf = await ctx.browser.screenshot({ fullPage: !!flags.full, target, format, quality, ifChanged: !!flags["if-changed"] });
+      const threshold = flags.threshold !== undefined ? num(flags.threshold, 0) : undefined;
+      const buf = await ctx.browser.screenshot({ fullPage: !!flags.full, target, format, quality, ifChanged: !!flags["if-changed"], threshold });
       if (!buf) return "unchanged";
       mkdirSync(dir, { recursive: true });
       writeFileSync(out, buf);
@@ -254,11 +271,17 @@ export const COMMANDS: Record<string, Cmd> = {
   },
   tabs: { usage: "tabs   list tabs", async run(ctx) { return ctx.browser.listTabs(); } },
   tab: {
-    usage: "tab <index> | tab new [url] | tab close [index]",
-    async run(ctx, args) {
+    usage: "tab <index> | tab new [url] | tab close [index] [--force] | tab keep <live|throttled|frozen> [index]",
+    async run(ctx, args, flags) {
       need(args, 1, this.usage);
       if (args[0] === "new") { await ctx.browser.newTab(args[1]); return ctx.browser.listTabs(); }
-      if (args[0] === "close") { await ctx.browser.closeTab(args[1] === undefined ? undefined : Number(args[1])); return ctx.browser.listTabs(); }
+      if (args[0] === "close") { await ctx.browser.closeTab(args[1] === undefined ? undefined : Number(args[1]), !!flags.force); return ctx.browser.listTabs(); }
+      if (args[0] === "keep") {
+        need(args, 2, this.usage);
+        const mode = args[1];
+        if (mode !== "live" && mode !== "throttled" && mode !== "frozen") throw new Error("tab keep expects live, throttled, or frozen");
+        return ctx.browser.tabKeep(mode, args[2] === undefined ? undefined : Number(args[2]));
+      }
       await ctx.browser.switchTab(Number(args[0]));
       return ctx.browser.listTabs();
     },
@@ -274,13 +297,22 @@ export const COMMANDS: Record<string, Cmd> = {
     async run(ctx, args) { need(args, 1, this.usage); return JSON.stringify(await ctx.browser.send(args[0], args[1] ? JSON.parse(args.slice(1).join(" ")) : {})); },
   },
   read: {
-    usage: "read [url] [--raw] [--require-md] [--outline] [--filter T] [--llms index|full] [--timeout ms]   read a page as markdown/text (URL reads do not launch Chrome)",
+    usage: "read [url] [--auth NAME] [--raw] [--require-md] [--outline] [--filter T] [--llms index|full] [--timeout ms]   read a page as markdown/text (URL reads do not launch Chrome)",
     async run(ctx, args, flags) {
+      let headers: Record<string, string> | undefined;
+      if (args[0] && typeof flags.auth === "string") {
+        const { getVaultEntry, cookieHeaderForUrl } = await import("./auth.js");
+        const entry = getVaultEntry(flags.auth);
+        headers = { ...(entry.headers ?? {}) };
+        const cookie = cookieHeaderForUrl(entry.state, args[0]);
+        if (cookie) headers.Cookie = cookie;
+      }
       const opts = {
         raw: !!flags.raw, requireMd: !!flags["require-md"], outline: !!flags.outline,
         filter: typeof flags.filter === "string" ? flags.filter : undefined,
         llms: (flags.llms === "index" || flags.llms === "full" ? flags.llms : undefined) as "index" | "full" | undefined,
         timeoutMs: num(flags.timeout, 10_000),
+        headers,
       };
       if (opts.llms && !args[0]) throw new Error("--llms needs a URL");
       if (args[0]) {
@@ -401,12 +433,13 @@ export const COMMANDS: Record<string, Cmd> = {
   },
   drag: { usage: "drag <source> <target>", async run(ctx, args) { need(args, 2, this.usage, true); await ctx.browser.drag(args[0], args[1]); return "ok"; } },
   keyboard: {
-    usage: "keyboard type <text> | keyboard inserttext <text>",
+    usage: "keyboard type <text> | keyboard inserttext <text> | keyboard paste <text>",
     async run(ctx, args) {
       need(args, 2, this.usage);
       const text = args.slice(1).join(" ");
       if (args[0] === "type") { await ctx.browser.typeKeys(text); return "ok"; }
       if (args[0] === "inserttext") { await ctx.browser.type(text); return "ok"; }
+      if (args[0] === "paste") { await ctx.browser.keyboardPaste(text); return "ok"; }
       throw new Error(`usage: ${this.usage}`);
     },
   },
@@ -514,6 +547,7 @@ export const COMMANDS: Record<string, Cmd> = {
         if (typeof flags.body === "string") route.body = flags.body;
         if (flags.status !== undefined) route.status = num(flags.status, 200);
         if (typeof flags["content-type"] === "string") route.contentType = flags["content-type"];
+        if (typeof flags["allow-origin"] === "string") route.allowOrigin = flags["allow-origin"];
         if (typeof flags["resource-type"] === "string") route.resourceTypes = flags["resource-type"].split(",").map((s) => s.trim()).filter(Boolean);
         await b.route(route);
         return `ok route ${args[1]}${route.abort ? " (abort)" : ""}`;
@@ -576,6 +610,162 @@ export const COMMANDS: Record<string, Cmd> = {
       throw new Error(`usage: ${this.usage}`);
     },
   },
+  auth: {
+    usage: "auth login <name> [--no-navigate] [--force] | auth save-session <name> | auth capture <name> <url> | auth save <name> --url U --username U --password-stdin | auth list | auth show <name> | auth delete <name>",
+    async run(ctx, args, flags) {
+      need(args, 1, this.usage);
+      const sub = args[0];
+      const { loginWithVault, saveAuthSession } = await import("./auth.js");
+      if (sub === "login") {
+        need(args, 2, this.usage);
+        const r = await loginWithVault(ctx.browser, args[1], {
+          noNavigate: !!flags["no-navigate"],
+          forceCredentials: !!flags.force,
+          timeoutMs: num(flags.timeout, 15_000),
+        });
+        return `ok logged in (${r.mode}) — ${r.cookies} cookies, ${r.origins} origin(s) — ${r.url}`;
+      }
+      if (sub === "save-session") {
+        need(args, 2, this.usage);
+        const st = await ctx.browser.saveState();
+        const info = await ctx.browser.info();
+        const meta = saveAuthSession(args[1], info.url || "https://localhost/", st);
+        return `ok saved encrypted session "${meta.name}" (${meta.cookieCount} cookies, ${meta.originCount} origin(s))`;
+      }
+      throw new Error(`usage: ${this.usage}`);
+    },
+  },
+  "choose-files": {
+    usage: "choose-files <trigger-target> <file...> [--timeout ms]   click a trigger that opens a file chooser and attach files",
+    async run(ctx, args, flags) {
+      need(args, 2, this.usage, true);
+      const files = args.slice(1).map((f) => resolvePath(ctx.cwd, f));
+      for (const f of files) if (!existsSync(f)) throw new Error(`no such file: ${f}`);
+      await ctx.browser.chooseFiles(args[0], files, num(flags.timeout, 10_000));
+      return `ok chose ${files.length} file(s)`;
+    },
+  },
+  webmcp: {
+    usage: "webmcp list [--json] | webmcp invoke <tool> [json-input]   discover and call page WebMCP tools",
+    async run(ctx, args, flags) {
+      const sub = args[0] ?? "list";
+      const { discoverWebMcp, formatWebMcpList, invokeWebMcp } = await import("./webmcp.js");
+      if (sub === "list") {
+        const tools = await discoverWebMcp(ctx.browser);
+        return flags.json ? jsonOut({ tools }) : formatWebMcpList(tools);
+      }
+      if (sub === "invoke") {
+        need(args, 2, this.usage);
+        const input = args[2] ? JSON.parse(args.slice(2).join(" ")) : {};
+        const res = await invokeWebMcp(ctx.browser, args[1], input);
+        return typeof res === "string" ? res : jsonOut(res);
+      }
+      throw new Error(`usage: ${this.usage}`);
+    },
+  },
+  flow: {
+    usage: "flow record start|stop|clear | flow steps [--json] | flow save <name> [--param k=v] [--output id] [--from N] [--to N] [--description text] | flow run <name> [--param k=v] [--where k=v] [--fields a,b] [--limit N] [--auth NAME] [--timeout ms] | flow list [--origin host] | flow show <name> | flow delete <name>",
+    async run(ctx, args, flags) {
+      need(args, 1, this.usage);
+      const sub = args[0];
+      const { deleteFlow, listFlows, loadFlow, runSavedFlow, saveRecordedFlow } = await import("./flow.js");
+      const parseParamPairs = (raw: unknown): Record<string, string> => {
+        const out: Record<string, string> = {};
+        if (typeof raw !== "string") return out;
+        for (const item of raw.split(",")) {
+          const eq = item.indexOf("=");
+          if (eq > 0) out[item.slice(0, eq).trim()] = item.slice(eq + 1).trim();
+        }
+        return out;
+      };
+      if (sub === "record") {
+        if (!ctx.flow) throw new Error("flow recorder not available");
+        const act = args[1] ?? "start";
+        if (act === "start") { ctx.flow.start(ctx.browser); return "ok recording flow"; }
+        if (act === "stop") { ctx.flow.stop(ctx.browser); return `ok stopped recording (${ctx.flow.steps.length} step(s))`; }
+        if (act === "clear") { ctx.flow.clear(); return "ok cleared recorded flow steps"; }
+        throw new Error(`usage: ${this.usage}`);
+      }
+      if (sub === "steps") {
+        const steps = ctx.flow?.steps ?? [];
+        if (flags.json) return jsonOut({ active: !!ctx.flow?.active, steps });
+        if (!steps.length) return "(no recorded steps — run `mb flow record start` or launch with `--capture-flow`)";
+        return steps.map((s) => `[${s.seq}] ${s.ok ? "ok" : "ERR"} ${s.argv.join(" ")} (${s.requests.length} json req${s.requests.length === 1 ? "" : "s"})${s.requests.length ? "\n  " + s.requests.map((r) => `${r.id} ${r.method} ${r.status ?? "?"} ${r.url}`).join("\n  ") : ""}`).join("\n");
+      }
+      if (sub === "save") {
+        need(args, 2, this.usage);
+        if (!ctx.flow) throw new Error("flow recorder not available");
+        const flow = saveRecordedFlow(ctx.flow, {
+          name: args[1],
+          description: typeof flags.description === "string" ? flags.description : undefined,
+          params: parseParamPairs(flags.param),
+          outputId: typeof flags.output === "string" ? flags.output : undefined,
+          from: flags.from !== undefined ? Number(flags.from) : undefined,
+          to: flags.to !== undefined ? Number(flags.to) : undefined,
+        });
+        return flags.json ? jsonOut(flow) : `ok saved flow "${flow.name}" (tier=${flow.preferredTier}, ${flow.steps.length} step(s), params=[${flow.params.join(", ")}])`;
+      }
+      if (sub === "run") {
+        need(args, 2, this.usage);
+        const r = await runSavedFlow({
+          name: args[1],
+          params: parseParamPairs(flags.param),
+          where: typeof flags.where === "string" ? flags.where : undefined,
+          fields: typeof flags.fields === "string" ? flags.fields.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+          limit: flags.limit !== undefined ? Number(flags.limit) : undefined,
+          auth: typeof flags.auth === "string" ? flags.auth : undefined,
+          timeoutMs: num(flags.timeout, 30_000),
+          browser: ctx.browser,
+          replayCommand: (argv) => dispatch(ctx, argv),
+        });
+        return flags.json ? jsonOut(r) : (typeof r.data === "string" ? r.data : JSON.stringify(r.data, null, 2));
+      }
+      if (sub === "list") {
+        const list = listFlows(typeof flags.origin === "string" ? flags.origin : undefined);
+        if (flags.json) return jsonOut({ flows: list });
+        if (!list.length) return "no saved flows";
+        return list.map((f) => `${f.name}\ttier=${f.preferredTier}\t${f.verified ? "verified" : "unverified"}\t${f.origin}${f.params.length ? `\tparams=${f.params.join(",")}` : ""}`).join("\n");
+      }
+      if (sub === "show") {
+        need(args, 2, this.usage);
+        return JSON.stringify(loadFlow(args[1]), null, 2);
+      }
+      if (sub === "delete" || sub === "remove") {
+        need(args, 2, this.usage);
+        const deleted = deleteFlow(args[1]);
+        return `ok deleted flow ${deleted}`;
+      }
+      throw new Error(`usage: ${this.usage}`);
+    },
+  },
+  live: {
+    usage: "live [start] [--port 4848] | live stop | live status   start local browser live-view & human handoff UI",
+    async run(ctx, args, flags) {
+      const sub = args[0] ?? "start";
+      if (!ctx.live) throw new Error("live server not available in this context");
+      if (sub === "status") {
+        const cur = ctx.live.get();
+        return cur ? `live running at ${cur.url}` : "live stopped";
+      }
+      if (sub === "stop") {
+        const cur = ctx.live.get();
+        if (!cur) return "live not running";
+        await cur.stop();
+        ctx.live.set(undefined);
+        return "ok stopped live view";
+      }
+      if (sub === "start") {
+        const cur = ctx.live.get();
+        if (cur) return `ok live view already running at ${cur.url}`;
+        const { startLiveView } = await import("./live.js");
+        const port = num(flags.port, 4848);
+        const handle = await startLiveView(ctx.browser, port);
+        ctx.live.set(handle);
+        return `ok live view at ${handle.url}`;
+      }
+      throw new Error(`usage: ${this.usage}`);
+    },
+  },
   profiler: {
     usage: "profiler start | profiler stop [path]",
     async run(ctx, args) {
@@ -614,9 +804,11 @@ COMMANDS.scrollinto = COMMANDS.scrollintoview;
 COMMANDS.key = COMMANDS.press;
 
 export const EXTRA_USAGE: Record<string, string> = {
-  start: "start [--cdp URL|PORT] [--headful] [--profile DIR] [--block image,font]   start daemon explicitly (each --session NAME is its own browser; --profile DIR persists it)",
+  start: "start [--cdp URL|PORT] [--auto-connect] [--headful] [--profile NAME|DIR] [--allowed-domains CSV] [--block image,font]   start daemon explicitly",
   mcp: "mcp   run as an MCP server over stdio (same warm browser as the CLI)",
-  doctor: "doctor [--fix]   diagnose Chrome, state directory and config (no browser)",
+  doctor: "doctor [--fix]   diagnose Chrome, state directory, vault and config (no browser)",
+  install: "install [--full] [--force] [--check]   download Chrome for Testing if no local Chrome is installed",
+  profiles: "profiles [--json]   list local Chrome/Brave/Edge/Arc profiles available for --profile <name>",
   skills: "skills list | skills get <name> | skills path [name]   version-matched agent skills",
   "install-skill": "install-skill [--project | --dir DIR | --print]   install SKILL.md for coding agents",
   stop: "stop [--all]   stop the current session (or all)",
@@ -637,10 +829,12 @@ export function usageFor(name: string): string | undefined {
 const KNOWN_FLAGS = new Set([
   "interactive", "full", "snapshot", "diff", "baseline", "help",
   "timeout", "file", "f", "props", "max", "name", "exact",
+  "viewport", "viewport-only", "selector", "root", "by", "modifiers", "threshold", "force", "allow-origin", "no-hints",
+  "param", "output", "from", "to", "description", "where", "fields", "limit", "origin", "auth", "port", "no-navigate",
   // Global launch options are only read before the command; after it they stay ignored, as before.
   "session", "config", "cdp", "headful", "profile", "block", "chrome", "idle", "proxy", "headers",
-  "user-agent", "ignore-https-errors", "init-script", "download-path", "color-scheme", "viewport",
-  "extension", "args", "no-auto-dialog",
+  "user-agent", "ignore-https-errors", "init-script", "download-path", "color-scheme",
+  "extension", "args", "no-auto-dialog", "allowed-domains", "auto-connect", "capture-flow",
 ]);
 for (const usage of [...Object.values(COMMANDS).map((c) => c.usage), ...Object.values(EXTRA_USAGE), RUN_HELP])
   for (const m of usage.matchAll(/--([a-zA-Z][\w-]*)/g)) KNOWN_FLAGS.add(m[1]);

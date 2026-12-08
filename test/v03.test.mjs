@@ -1,0 +1,548 @@
+// Comprehensive v0.3.0 verification suite: bug fixes, zero-leak proof, Shadow DOM, strict form
+// preconditions, disambiguation hints, Encrypted Auth Vault, Watch 2.0 authenticated dashboards,
+// Saved Flows, WebMCP, Live View, and native C11 thin client parity.
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  ActionError, Browser, VERSION, discoverWebMcp, findChrome, invokeWebMcp,
+  listAuthProfiles, saveAuthCredentials, snapshotChromeProfile, startLiveView,
+} from "../dist/index.js";
+import { parseCondition as watchParseCond, shouldFire } from "../dist/watch.js";
+import { detectNotifyFormat } from "../dist/watch-notify.js";
+import { nativeBinaryPath } from "../scripts/native-name.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const root = join(here, "..");
+const cli = join(root, "dist", "cli.js");
+const skip = !findChrome() && "no Chrome found";
+const home = mkdtempSync(join(tmpdir(), "mb-v03-"));
+const session = `v03-${process.pid}`;
+const env = { ...process.env, MONAD_HOME: home, MONAD_SESSION: session, MONAD_NO_SANDBOX: "1", NO_COLOR: "1" };
+
+const mb = (...args) => execFileSync(process.execPath, [cli, ...args], { env, encoding: "utf8", timeout: 60_000 }).trim();
+const mbRaw = (...args) => spawnSync(process.execPath, [cli, ...args], { env, encoding: "utf8", timeout: 60_000 });
+
+// Local mock server simulating an authenticated SPA dashboard, JSON API, ETag, WebMCP, Shadow DOM,
+// forms, duplicate buttons, and file chooser.
+let srv;
+let base = "";
+
+const MOCK_SERVER = String.raw`
+const http = require("http");
+let st = {
+  validToken: "tok-v1",
+  revenue: 1000,
+  etag: '"rev-1"',
+  chartColor: "#22c55e",
+  items: [
+    { id: 1, title: "Alpha", status: "open", q: "cats" },
+    { id: 2, title: "Beta", status: "closed", q: "cats" },
+    { id: 3, title: "Gamma", status: "open", q: "dogs" },
+    { id: 4, title: "Delta", status: "open", q: "dogs" },
+  ],
+  webhooks: [],
+};
+
+const isAuthed = (req) => {
+  const c = req.headers.cookie || "";
+  return c.includes("sid=" + st.validToken);
+};
+
+const server = http.createServer((req, res) => {
+  const u = new URL(req.url, "http://127.0.0.1");
+  if (u.pathname === "/__ctrl") {
+    let body = "";
+    req.on("data", (d) => { body += d; });
+    req.on("end", () => {
+      if (req.method === "POST") {
+        const patch = JSON.parse(body || "{}");
+        if (patch.__clearWebhooks) st.webhooks = [];
+        delete patch.__clearWebhooks;
+        Object.assign(st, patch);
+      }
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(st));
+    });
+    return;
+  }
+  if (u.pathname === "/webhook") {
+    let body = "";
+    req.on("data", (d) => { body += d; });
+    req.on("end", () => {
+      st.webhooks.push({ headers: req.headers, body });
+      res.end("ok");
+    });
+    return;
+  }
+  if (u.pathname === "/login") {
+    if (req.method === "POST") {
+      let body = "";
+      req.on("data", (d) => { body += d; });
+      req.on("end", () => {
+        const params = new URLSearchParams(body);
+        if (params.get("username") === "admin" && params.get("password") === "s3cret!") {
+          res.writeHead(302, {
+            "Set-Cookie": "sid=" + st.validToken + "; Path=/; HttpOnly",
+            "Location": "/dashboard",
+          });
+          res.end();
+        } else {
+          res.writeHead(401, { "content-type": "text/html" });
+          res.end("<h1>Invalid credentials</h1>");
+        }
+      });
+      return;
+    }
+    res.setHeader("content-type", "text/html");
+    res.end('<!doctype html><title>Sign in</title><h1>Sign in</h1><form method="POST" action="/login"><input name="username" type="text"><input name="password" type="password"><button type="submit">Log in</button></form>');
+    return;
+  }
+  if (u.pathname === "/dashboard") {
+    if (!isAuthed(req)) {
+      res.writeHead(302, { Location: "/login" });
+      res.end();
+      return;
+    }
+    res.setHeader("content-type", "text/html");
+    res.end('<!doctype html><title>Dashboard</title><div class="user-badge">admin</div><div id="kpi"></div><canvas id="chart" width="120" height="60"></canvas><script>localStorage.setItem("dashToken","live-v1"); setTimeout(() => { fetch("/api/metrics").then(r=>r.json()).then(d=>{ document.getElementById("kpi").textContent = "Revenue: $" + d.data.revenue; const ctx = document.getElementById("chart").getContext("2d"); ctx.fillStyle = d.data.chartColor; ctx.fillRect(0,0,120,60); }); }, 50);</script>');
+    return;
+  }
+  if (u.pathname === "/api/metrics") {
+    if (!isAuthed(req)) { res.writeHead(401); res.end('{"error":"unauthorized"}'); return; }
+    if (req.headers["if-none-match"] === st.etag) { res.writeHead(304, { ETag: st.etag }); res.end(); return; }
+    res.writeHead(200, { "content-type": "application/json", ETag: st.etag });
+    res.end(JSON.stringify({ ok: true, data: { revenue: st.revenue, chartColor: st.chartColor } }));
+    return;
+  }
+  if (u.pathname === "/etag-page") {
+    if (req.headers["if-none-match"] === st.etag) { res.writeHead(304, { ETag: st.etag }); res.end(); return; }
+    res.writeHead(200, { "content-type": "text/html", ETag: st.etag });
+    res.end("<html><body><main><span id='v'>" + st.revenue + "</span></main></body></html>");
+    return;
+  }
+  if (u.pathname === "/shadow-forms") {
+    res.setHeader("content-type", "text/html");
+    res.end('<!doctype html><title>Shadow & Forms</title>' +
+      '<div id="not-editable">Static</div>' +
+      '<input id="ro" readonly value="locked">' +
+      '<input id="dt" type="date">' +
+      '<input id="clr" type="color">' +
+      '<input id="rng" type="range" min="0" max="100" value="10">' +
+      '<select id="sel"><option value="a">Alpha Option</option><option value="b">Beta Option</option></select>' +
+      '<div id="rows">' +
+      '  <div class="row" id="r1"><span>Staging API</span> <button data-testid="del-1">Delete</button></div>' +
+      '  <div class="row" id="r2"><span>Prod API</span> <button data-testid="del-2">Delete</button></div>' +
+      '</div>' +
+      '<div id="host"></div>' +
+      '<button id="chooser-btn">Pick</button><div id="chosen"></div>' +
+      '<script>' +
+      'const sr = document.getElementById("host").attachShadow({ mode: "open" });' +
+      'sr.innerHTML = "<label for=sinput>Shadow Email</label><input id=sinput data-testid=shadow-mail><button id=sbtn>Shadow Go</button><span id=sout></span>";' +
+      'sr.getElementById("sbtn").onclick = () => { sr.getElementById("sout").textContent = "shadow:" + sr.getElementById("sinput").value; };' +
+      'document.getElementById("chooser-btn").onclick = () => { const f = document.createElement("input"); f.type="file"; f.onchange = () => { document.getElementById("chosen").textContent = f.files[0].name; }; f.click(); };' +
+      '</script>');
+    return;
+  }
+  if (u.pathname === "/webmcp") {
+    res.setHeader("content-type", "text/html");
+    res.end('<!doctype html><title>WebMCP Page</title><h1>WebMCP</h1><script>' +
+      'navigator.modelContext = { tools: [{ name: "sum", description: "Add two numbers", inputSchema: { type: "object" } }], ' +
+      'callTool: async (name, args) => { if (name === "sum") return { total: (args.a || 0) + (args.b || 0) }; throw new Error("unknown"); } };' +
+      '</script>');
+    return;
+  }
+  if (u.pathname === "/flow-app") {
+    res.setHeader("content-type", "text/html");
+    res.end('<!doctype html><title>Flow App</title><input id="q"><button id="go">Search</button><pre id="out"></pre><script>' +
+      'document.getElementById("go").onclick = async () => { const q = document.getElementById("q").value; const r = await fetch("/api/items?q=" + encodeURIComponent(q)); document.getElementById("out").textContent = await r.text(); };' +
+      '</script>');
+    return;
+  }
+  if (u.pathname === "/api/items") {
+    const q = u.searchParams.get("q") || "";
+    const hits = q ? st.items.filter((x) => x.q === q) : st.items;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ items: hits }));
+    return;
+  }
+  res.writeHead(404);
+  res.end("not found");
+});
+server.listen(0, "127.0.0.1", () => console.log("PORT " + server.address().port));
+`;
+
+const ctrl = async (patch) => {
+  const res = await fetch(`${base}/__ctrl`, {
+    method: patch ? "POST" : "GET",
+    headers: { "content-type": "application/json" },
+    body: patch ? JSON.stringify(patch) : undefined,
+  });
+  return res.json();
+};
+
+before(async () => {
+  srv = spawn(process.execPath, ["-e", MOCK_SERVER], { stdio: ["ignore", "pipe", "inherit"] });
+  const line = await new Promise((resolve) => srv.stdout.once("data", (d) => resolve(String(d))));
+  const port = Number(/PORT (\d+)/.exec(line)[1]);
+  base = `http://127.0.0.1:${port}`;
+});
+
+after(() => {
+  try { mb("stop"); } catch { /* ignore */ }
+  srv?.kill();
+  rmSync(home, { recursive: true, force: true });
+});
+
+test("SDK exports & version 0.3.0", () => {
+  assert.equal(VERSION, "0.3.0");
+  assert.equal(typeof Browser, "function");
+  assert.equal(typeof ActionError, "function");
+  assert.equal(detectNotifyFormat("https://hooks.slack.com/services/a/b/c"), "slack");
+  assert.equal(detectNotifyFormat("https://discord.com/api/webhooks/1/2"), "discord");
+  assert.equal(detectNotifyFormat("https://api.telegram.org/bot123/sendMessage"), "telegram");
+  assert.equal(detectNotifyFormat("os"), "os");
+  assert.equal(detectNotifyFormat("https://ntfy.sh/topic"), "ntfy");
+});
+
+test("Watch 2.0 delta, increased, decreased, present, missing conditions", () => {
+  assert.equal(shouldFire("page", watchParseCond("increased"), true, "$100", "$120"), true);
+  assert.equal(shouldFire("page", watchParseCond("increased"), true, "$100", "$90"), false);
+  assert.equal(shouldFire("page", watchParseCond("decreased"), true, "$100", "$80"), true);
+  assert.equal(shouldFire("page", watchParseCond("delta > 10%"), true, "100", "115"), true);
+  assert.equal(shouldFire("page", watchParseCond("delta > 10%"), true, "100", "105"), false);
+  assert.equal(shouldFire("page", watchParseCond("delta < -20"), true, "100", "75"), true);
+  assert.equal(shouldFire("page", watchParseCond("present"), true, "", "in stock"), true);
+  assert.equal(shouldFire("page", watchParseCond("missing"), true, "alert", ""), true);
+});
+
+test("Zero CDP listener leak across 25 isolated renderHtml calls + CDP detach fast-fail", { skip }, async () => {
+  const b = new Browser({});
+  await b.start();
+  try {
+    const beforeCount = b.cdp.listenerCount();
+    for (let i = 0; i < 25; i++) {
+      await b.renderHtml(`${base}/etag-page`);
+    }
+    const afterCount = b.cdp.listenerCount();
+    assert.equal(afterCount, beforeCount, `leaked ${afterCount - beforeCount} CDP listeners`);
+
+    // Fast-fail on closed tab instead of 30s hang
+    await b.newTab(`${base}/etag-page`);
+    const t0 = Date.now();
+    const pending = b.evaluate("new Promise(() => {})").then(() => null, (e) => e);
+    await new Promise((r) => setTimeout(r, 30));
+    await b.closeTab();
+    const err = await pending;
+    assert.ok(err instanceof Error);
+    assert.match(err.message, /Target closed|detached|closed/i);
+    assert.ok(Date.now() - t0 < 2000, "detach should reject immediately, not hang 30s");
+  } finally {
+    await b.close();
+  }
+});
+
+test("Shadow DOM piercing, strict form preconditions, special inputs, disambiguation hints & safe healing", { skip }, async () => {
+  const b = new Browser({});
+  await b.start();
+  try {
+    await b.goto(`${base}/shadow-forms`);
+
+    // Shadow DOM targeting via CSS, label=, testid=
+    await b.fill("testid=shadow-mail", "ada@shadow.dev");
+    await b.click("#sbtn");
+    assert.equal(await b.text("#sout"), "shadow:ada@shadow.dev");
+    assert.equal(await b.getCount("#sinput"), 1);
+
+    // Strict form preconditions
+    await assert.rejects(() => b.fill("#not-editable", "x"), (e) => e instanceof ActionError && e.code === "not_editable");
+    await assert.rejects(() => b.fill("#ro", "x"), (e) => e instanceof ActionError && e.code === "read_only");
+    await assert.rejects(() => b.setChecked("#not-editable", true), (e) => e instanceof ActionError && e.code === "not_checkable");
+    await assert.rejects(() => b.select("#sel", ["a", "b"]), (e) => e instanceof ActionError && e.code === "not_multiple");
+
+    // Special input types (date, color, range)
+    await b.fill("#dt", "2026-12-08");
+    assert.equal(await b.getValue("#dt"), "2026-12-08");
+    await b.fill("#clr", "#ff00aa");
+    assert.equal(await b.getValue("#clr"), "#ff00aa");
+    await b.fill("#rng", "75");
+    assert.equal(await b.getValue("#rng"), "75");
+
+    // Select --by label / index
+    const picked = await b.select("#sel", ["1"], { by: "index" });
+    assert.deepEqual(picked, ["Beta Option"]);
+
+    // Disambiguation hints for duplicate "Delete" buttons
+    const snap = await b.snapshot();
+    assert.match(snap, /testid=del-1/);
+    assert.match(snap, /testid=del-2/);
+
+    // Scoped snapshot (--selector)
+    const scoped = await b.snapshot({ selector: "#r2" });
+    assert.match(scoped, /Prod API/);
+    assert.doesNotMatch(scoped, /Staging API/);
+
+    // Choose dynamically created file chooser
+    const tmpFile = join(home, "chosen.txt");
+    writeFileSync(tmpFile, "hi");
+    await b.chooseFiles("#chooser-btn", [tmpFile]);
+    assert.equal(await b.text("#chosen"), "chosen.txt");
+
+    // Keyboard Shift mapping & paste
+    await b.focus("testid=shadow-mail");
+    await b.fill("testid=shadow-mail", "");
+    await b.press("Shift+1");
+    await b.keyboardPaste("ok");
+    assert.equal(await b.getValue("testid=shadow-mail"), "!ok");
+  } finally {
+    await b.close();
+  }
+});
+
+test("Multi-origin non-overwriting loadState + domain containment (--allowed-domains)", { skip }, async () => {
+  const b = new Browser({ allowedDomains: ["127.0.0.1"] });
+  await b.start();
+  try {
+    await b.goto(`${base}/shadow-forms`);
+    await b.setStorage("local", "jwt", "old-token");
+    const saved = await b.saveState();
+    assert.equal(saved.origins.length, 1);
+
+    // Clear and load state -> applied once
+    await b.clearStorage("local");
+    await b.loadState(saved);
+    assert.equal((await b.storage("local")).jwt, "old-token");
+
+    // Rotate token and reload: loadState must NOT overwrite the rotated token!
+    await b.setStorage("local", "jwt", "rotated-token-v2");
+    await b.reload();
+    assert.equal((await b.storage("local")).jwt, "rotated-token-v2");
+
+    // Domain containment blocks disallowed host
+    await assert.rejects(() => b.goto("https://example.com/"), (e) => e instanceof ActionError && e.code === "domain_blocked");
+  } finally {
+    await b.close();
+  }
+});
+
+test("Encrypted Auth Vault + Watch 2.0 authenticated dashboard (ETag/304, API Tier 2, Render Tier 3, auth-expiry guard & auto-reauth, exec env, visual diff)", { skip }, async () => {
+  // 1. Save encrypted credentials via --password-stdin (password never echoed!)
+  const saveRes = spawnSync(process.execPath, [
+    cli, "auth", "save", "dash", "--url", `${base}/login`, "--username", "admin", "--password-stdin",
+  ], { env, input: "s3cret!\n", encoding: "utf8" });
+  assert.equal(saveRes.status, 0, saveRes.stderr);
+  assert.doesNotMatch(saveRes.stdout, /s3cret!/);
+  assert.match(mb("auth", "show", "dash"), /password: \(encrypted\)/);
+  assert.doesNotMatch(mb("auth", "show", "dash"), /s3cret!/);
+
+  // 2. Log into dashboard via vault -> captures encrypted session cookies automatically
+  const loginOut = mb("auth", "login", "dash");
+  assert.match(loginOut, /ok logged in \(credentials\)/);
+  assert.match(mb("auth", "show", "dash"), /cookies: [1-9]|session: [1-9]/);
+
+  // 3. `mb watch test` dry-run against authenticated dashboard with --wait-for css:#kpi (doesn't save!)
+  const dry = JSON.parse(mb("watch", "test", `${base}/dashboard`, "--auth", "dash", "--render", "--wait-for", "css:#kpi", "--extract", "css:#kpi", "--json"));
+  assert.equal(dry.ok, true);
+  assert.equal(dry.value, "Revenue: $1000");
+  assert.equal(JSON.parse(mb("watch", "list", "--json")).watches.length, 0);
+
+  // 4. Tier 1 ETag/304 HTTP watch
+  mb("watch", "add", `${base}/etag-page`, "--name", "etag-w", "--extract", "css:#v", "--every", "5m");
+  const etagCheck = JSON.parse(mb("watch", "check", "etag-w", "--json"));
+  assert.equal(etagCheck.checked, 1);
+  assert.equal(etagCheck.fired.length, 0);
+  const etagList = JSON.parse(mb("watch", "list", "--json")).watches.find((w) => w.name === "etag-w");
+  assert.equal(etagList.lastTier, "http-304");
+
+  // 5. Tier 2 Network API auto-promotion watch (1st run renders & discovers /api/metrics; 2nd run uses direct HTTP api-http!)
+  const execDump = join(home, "exec-dump.json");
+  const execScript = join(home, "on-fire.mjs");
+  writeFileSync(execScript, `
+    import { readFileSync, writeFileSync } from "node:fs";
+    const stdin = readFileSync(0, "utf8").trim();
+    writeFileSync(${JSON.stringify(execDump)}, JSON.stringify({
+      name: process.env.MB_WATCH_NAME,
+      prev: process.env.MB_WATCH_PREV,
+      next: process.env.MB_WATCH_NEXT,
+      stdin: stdin ? JSON.parse(stdin) : null,
+    }));
+  `);
+  mb(
+    "watch", "add", `${base}/dashboard`,
+    "--name", "rev-api",
+    "--auth", "dash",
+    "--extract", "network:**/api/metrics:data.revenue",
+    "--condition", "delta > 10%",
+    "--every", "5m",
+    "--exec", `${process.execPath} ${execScript}`,
+    "--notify", `${base}/webhook`,
+    "--notify-format", "json",
+  );
+  const wAfterAdd = JSON.parse(mb("watch", "list", "--json")).watches.find((w) => w.name === "rev-api");
+  assert.equal(wAfterAdd.lastValue, "1000");
+  assert.match(wAfterAdd.discoveredApiUrl, /\/api\/metrics$/);
+
+  // Bump revenue by 25% -> Tier 2 direct HTTP detects it, fires delta > 10%, passes MB_WATCH_* env & stdin JSON + JSON webhook!
+  await ctrl({ revenue: 1250, etag: '"rev-2"', __clearWebhooks: true });
+  const firedRes = JSON.parse(mb("watch", "check", "rev-api", "--json"));
+  assert.equal(firedRes.fired.length, 1);
+  assert.equal(firedRes.fired[0].tier, "api-http");
+  assert.equal(firedRes.fired[0].next, "1250");
+  const dump = JSON.parse(readFileSync(execDump, "utf8"));
+  assert.equal(dump.name, "rev-api");
+  assert.equal(dump.prev, "1000");
+  assert.equal(dump.next, "1250");
+  assert.equal(dump.stdin.fired, true);
+  const stateNow = await ctrl();
+  assert.equal(stateNow.webhooks.length, 1);
+  assert.equal(JSON.parse(stateNow.webhooks[0].body).event, "fired");
+
+  // 6. Auth-Expiry Guard (NO false fire!) + Auto-Reauth!
+  mb("watch", "add", `${base}/dashboard`, "--name", "dash-guard", "--auth", "dash", "--render", "--wait-for", "css:#kpi", "--extract", "css:#kpi", "--every", "5m");
+  mb("watch", "add", `${base}/dashboard`, "--name", "dash-auto", "--auth", "dash", "--auto-reauth", "--render", "--wait-for", "css:#kpi", "--extract", "css:#kpi", "--every", "5m");
+
+  // Rotate server token to expire existing session!
+  await ctrl({ validToken: "tok-v2", revenue: 1500, etag: '"rev-3"' });
+
+  // Without --auto-reauth: detects auth-expired, DOES NOT false-fire!
+  const expCheck = mbRaw("watch", "check", "dash-guard", "--json");
+  const expParsed = JSON.parse(expCheck.stdout);
+  assert.equal(expParsed.fired.length, 0);
+  assert.equal(expParsed.errors.length, 1);
+  assert.equal(expParsed.errors[0].authExpired, true);
+
+  // With --auto-reauth: automatically re-logs in via encrypted vault and reads the fresh $1500 value!
+  const autoCheck = JSON.parse(mb("watch", "check", "dash-auto", "--json"));
+  assert.equal(autoCheck.errors.length, 0);
+  assert.equal(autoCheck.fired.length, 1);
+  assert.equal(autoCheck.fired[0].next, "Revenue: $1500");
+
+  // 7. Visual diff watch on canvas chart
+  mb("watch", "add", `${base}/dashboard`, "--name", "chart-vis", "--auth", "dash", "--render", "--wait-for", "css:#kpi", "--extract", "visual:#chart", "--threshold", "0.05", "--every", "5m");
+  await ctrl({ chartColor: "#ef4444" });
+  const visFired = JSON.parse(mb("watch", "check", "chart-vis", "--json"));
+  assert.equal(visFired.fired.length, 1);
+
+  // 8. Watch pause / resume / edit / history
+  assert.match(mb("watch", "pause", "rev-api"), /ok paused/);
+  assert.equal(JSON.parse(mb("watch", "list", "--json")).watches.find((w) => w.name === "rev-api").enabled, false);
+  assert.match(mb("watch", "resume", "rev-api"), /ok resumed/);
+  assert.match(mb("watch", "edit", "rev-api", "--every", "10m"), /ok updated/);
+  const hist = JSON.parse(mb("watch", "history", "rev-api", "--json"));
+  assert.ok(hist.history.length >= 2);
+});
+
+test("Saved Flows (record -> save -> tiered HTTP replay with --where/--fields/--limit), WebMCP & Live View", { skip }, async () => {
+  // 1. WebMCP auto-discovery & invoke
+  mb("open", `${base}/webmcp`);
+  const wmSnap = mb("snapshot");
+  assert.match(wmSnap, /webmcp: tools available/);
+  const wmList = JSON.parse(mb("webmcp", "list", "--json"));
+  assert.equal(wmList.tools[0].name, "sum");
+  assert.equal(mb("webmcp", "invoke", "sum", '{"a":19,"b":23}'), '{"total":42}');
+
+  // 2. Saved Flows: record -> save with --param -> run with different param + --where + --fields + --limit
+  mb("flow", "record", "start");
+  mb("open", `${base}/flow-app`);
+  mb("fill", "#q", "cats");
+  mb("click", "#go");
+  mb("wait", "--text", "Alpha");
+  const saved = JSON.parse(mb("flow", "save", "item-search", "--param", "q=cats", "--json"));
+  assert.equal(saved.preferredTier, "http");
+  mb("flow", "record", "stop");
+
+  const replayed = JSON.parse(mb("flow", "run", "item-search", "--param", "q=dogs", "--where", "status=open", "--fields", "id,title", "--limit", "1", "--json"));
+  assert.equal(replayed.tier, "http");
+  assert.equal(replayed.data.items.length, 1);
+  assert.deepEqual(replayed.data.items[0], { id: 3, title: "Gamma" });
+  assert.match(mb("flow", "list"), /item-search/);
+  assert.match(mb("flow", "delete", "item-search"), /ok deleted/);
+
+  // 3. Live View HTTP + WebSocket security check
+  const liveStart = mb("live", "start", "--port", "0");
+  const m = /http:\/\/127\.0\.0\.1:(\d+)/.exec(liveStart);
+  assert.ok(m, `unexpected live output: ${liveStart}`);
+  const liveUrl = m[0];
+  const okStatus = await fetch(`${liveUrl}/api/status`);
+  assert.equal(okStatus.status, 200);
+  // Cross-origin request must be rejected with 403!
+  const evil = await fetch(`${liveUrl}/api/status`, { headers: { Origin: "http://evil.example" } });
+  assert.equal(evil.status, 403);
+  assert.match(mb("live", "stop"), /ok stopped/);
+
+  // 4. `run` new helpers: fetch() + receipt() + tabKeep()
+  const runOut = mb("run", `
+    await goto(${JSON.stringify(`${base}/flow-app`)});
+    const r = await fetch("/api/items?q=dogs");
+    await tabKeep("frozen");
+    return { status: r.status, count: JSON.parse(r.body).items.length, nav: receipt().navigated };
+  `);
+  const parsedRun = JSON.parse(runOut);
+  assert.equal(parsedRun.status, 200);
+  assert.equal(parsedRun.count, 2);
+});
+
+test("MCP flag injection protection", { skip }, () => {
+  const input = [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "browser_command", arguments: { argv: ["--allowed-domains", "*", "open", "https://example.com"] } } },
+  ].map((m) => JSON.stringify(m)).join("\n") + "\n";
+  const out = execFileSync(process.execPath, [cli, "mcp"], { env, input, encoding: "utf8" }).trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(out[1].result.isError, true);
+  assert.match(out[1].result.content[0].text, /cannot be passed via MCP/);
+});
+
+test("Native C11 thin client (36 KB) handles all v0.3 commands, TTY color UI & --json parity", { skip }, () => {
+  const nativeBin = nativeBinaryPath(root, process.platform, process.arch);
+  if (!nativeBin || !existsSync(nativeBin)) return;
+  const runNative = (args, extraEnv = {}) =>
+    execFileSync(nativeBin, args, { env: { ...env, MONAD_NODE_CLI: cli, ...extraEnv }, encoding: "utf8" });
+
+  // Local / nodeOnly commands MUST work even while a warm daemon is running!
+  assert.match(runNative(["doctor"]), /monad-browser doctor/);
+  assert.match(runNative(["watch", "list"]), /etag-w|no watchers/);
+  assert.match(runNative(["skills", "list"]), /^core\t/m);
+  assert.match(runNative(["auth", "list"]), /dash/);
+
+  // Warm daemon command with FORCE_COLOR=1 returns daemon-rendered semantic ANSI UI!
+  const colored = runNative(["url"], { FORCE_COLOR: "1", NO_COLOR: "" });
+  assert.ok(colored.length > 0);
+  const coloredClick = runNative(["open", `${base}/etag-page`], { FORCE_COLOR: "1", NO_COLOR: "" });
+  assert.match(coloredClick, /\x1b\[/);
+
+  // --json stays byte-clean even under FORCE_COLOR=1!
+  const cleanJson = runNative(["snapshot", "--json"], { FORCE_COLOR: "1", NO_COLOR: "" });
+  assert.doesNotMatch(cleanJson, /\x1b\[/);
+  assert.equal(JSON.parse(cleanJson).kind, "full");
+});
+
+test("Profile snapshot safely copies auth files, skips Cache, and patches Preferences", () => {
+  const fakeRoot = mkdtempSync(join(tmpdir(), "mb-prof-src-"));
+  try {
+    const def = join(fakeRoot, "Default");
+    mkdirSync(join(def, "Cache"), { recursive: true });
+    writeFileSync(join(fakeRoot, "Local State"), JSON.stringify({ profile: { info_cache: { Default: { name: "Work" } } } }));
+    writeFileSync(join(def, "Cookies"), "sqlite-cookies");
+    writeFileSync(join(def, "Cache", "huge.bin"), "skip-me");
+    writeFileSync(join(def, "Preferences"), JSON.stringify({ profile: { exit_type: "Crashed", exited_cleanly: false } }));
+
+    const snap = snapshotChromeProfile({
+      browser: "Chrome", dirName: "Default", displayName: "Work", userDataDir: fakeRoot, profilePath: def,
+    });
+    try {
+      assert.equal(readFileSync(join(snap.userDataDir, "Default", "Cookies"), "utf8"), "sqlite-cookies");
+      assert.equal(existsSync(join(snap.userDataDir, "Default", "Cache")), false);
+      const prefs = JSON.parse(readFileSync(join(snap.userDataDir, "Default", "Preferences"), "utf8"));
+      assert.equal(prefs.profile.exit_type, "Normal");
+      assert.equal(prefs.profile.exited_cleanly, true);
+    } finally {
+      rmSync(snap.userDataDir, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(fakeRoot, { recursive: true, force: true });
+  }
+});

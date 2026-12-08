@@ -119,7 +119,14 @@ function collect(fix: boolean): { lines: string[]; report: DoctorReport } {
     checks.push({ status: "info", label: "project config", value: "none (optional)" });
   }
 
-  const footer = "Run `mb start` to launch a browser.";
+  const vault = join(dir, "vault");
+  if (existsSync(vault)) {
+    const count = readdirSync(vault).filter((f) => f.endsWith(".enc.json")).length;
+    lines.push(ok(`auth vault ${count} encrypted profile${count === 1 ? "" : "s"}`));
+    checks.push({ status: "pass", label: "auth vault", value: `${count} encrypted profile${count === 1 ? "" : "s"}`, detail: vault });
+  }
+
+  const footer = "Run `mb start` to launch a browser (or `mb install` if Chrome is missing).";
   lines.push("", footer);
   const summary = {
     pass: checks.filter((c) => c.status === "pass").length,

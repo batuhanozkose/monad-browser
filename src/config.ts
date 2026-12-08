@@ -26,6 +26,9 @@ export type Config = {
   screenshotFormat?: "png" | "jpeg";
   screenshotQuality?: number;
   watchNotifyUrl?: string;
+  allowedDomains?: string[];
+  autoConnect?: boolean;
+  profile?: string;
 };
 
 function readJson(path: string, explicit: boolean): Config {
@@ -70,6 +73,11 @@ function readJson(path: string, explicit: boolean): Config {
   out.screenshotFormat = parsed.screenshotFormat === "jpeg" || parsed.screenshotFormat === "png" ? parsed.screenshotFormat : undefined;
   out.screenshotQuality = num(parsed.screenshotQuality);
   out.watchNotifyUrl = str(parsed.watchNotifyUrl);
+  out.allowedDomains = Array.isArray(parsed.allowedDomains)
+    ? parsed.allowedDomains.filter((x: unknown) => typeof x === "string")
+    : str(parsed.allowedDomains)?.split(",").map((s) => s.trim()).filter(Boolean);
+  out.autoConnect = bool(parsed.autoConnect);
+  out.profile = str(parsed.profile);
   return out;
 }
 
@@ -90,5 +98,10 @@ export function loadConfig(cwd = process.cwd(), explicit?: string): Config {
   if (env.MONAD_SCREENSHOT_DIR) cfg.screenshotDir = env.MONAD_SCREENSHOT_DIR;
   if (env.MONAD_DOWNLOAD_PATH) cfg.downloadPath = env.MONAD_DOWNLOAD_PATH;
   if (env.MONAD_WATCH_NOTIFY_URL) cfg.watchNotifyUrl = env.MONAD_WATCH_NOTIFY_URL;
+  if (env.MONAD_PROFILE) cfg.profile = env.MONAD_PROFILE;
+  if (env.MONAD_AUTO_CONNECT === "1" || env.MONAD_AUTO_CONNECT === "true") cfg.autoConnect = true;
+  if (env.MONAD_ALLOWED_DOMAINS !== undefined) {
+    cfg.allowedDomains = env.MONAD_ALLOWED_DOMAINS.split(",").map((s) => s.trim()).filter(Boolean);
+  }
   return cfg;
 }

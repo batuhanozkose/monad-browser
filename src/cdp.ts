@@ -1,7 +1,7 @@
 // Minimal CDP client over the browser-level WebSocket, using flattened sessions.
 // Uses Node >=22's built-in WebSocket; no dependencies.
 
-type Pending = { resolve: (v: any) => void; reject: (e: Error) => void; method: string };
+type Pending = { resolve: (v: any) => void; reject: (e: Error) => void; method: string; sessionId?: string };
 type Listener = (params: any, sessionId?: string) => void;
 
 export class CDPError extends Error {
@@ -49,6 +49,7 @@ export class CDP {
       }, timeoutMs);
       this.pending.set(id, {
         method,
+        sessionId,
         resolve: (v) => { clearTimeout(timer); resolve(v); },
         reject: (e) => { clearTimeout(timer); reject(e); },
       });
@@ -56,11 +57,29 @@ export class CDP {
     });
   }
 
+  rejectSession(sessionId: string, reason = "Target closed: CDP session detached") {
+    for (const [id, p] of this.pending) {
+      if (p.sessionId === sessionId) {
+        this.pending.delete(id);
+        p.reject(new Error(`${reason} (${p.method})`));
+      }
+    }
+  }
+
   on(event: string, fn: Listener): () => void {
     let set = this.listeners.get(event);
     if (!set) this.listeners.set(event, (set = new Set()));
     set.add(fn);
-    return () => set!.delete(fn);
+    return () => {
+      set!.delete(fn);
+      if (set!.size === 0) this.listeners.delete(event);
+    };
+  }
+
+  listenerCount(): number {
+    let n = 0;
+    for (const set of this.listeners.values()) n += set.size;
+    return n;
   }
 
   /** Resolve on the next matching event (optionally filtered by session/predicate). */
@@ -91,7 +110,12 @@ export class CDP {
       else p.resolve(msg.result ?? {});
       return;
     }
-    if (msg.method) this.emit(msg.method, msg.params ?? {}, msg.sessionId);
+    if (msg.method) {
+      if (msg.method === "Target.detachedFromTarget" && msg.params?.sessionId) {
+        this.rejectSession(msg.params.sessionId);
+      }
+      this.emit(msg.method, msg.params ?? {}, msg.sessionId);
+    }
   }
 
   close() { try { this.ws.close(); } catch { /* ignore */ } }

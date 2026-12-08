@@ -1,20 +1,37 @@
-// Watchers: page / RSS / GitHub release sources, condition-gated wakeups, backoff and a timer
-// that lives in the session daemon (or in `mb watch run` for CI/systemd). Zero runtime deps.
+// Watchers 2.0: authenticated dashboard / page / API / visual / RSS / GitHub release monitoring,
+// 3-tier execution (HTTP+ETag -> API HTTP -> isolated Chrome BrowserContext), auth-expiry guard &
+// auto-reauth, anti-flapping confirm/cooldown, rich hooks & append-only JSONL history. Zero deps.
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { diffLines, renderDiff } from "./diff.js";
+import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve as resolvePath } from "node:path";
+import { cookieHeaderForUrl, getVaultEntry, hasVaultEntry } from "./auth.js";
+import type { IsolatedRenderOptions, IsolatedRenderResult, SavedOriginStorage, SavedState } from "./browser.js";
+import { diffLines, matchGlob, renderDiff } from "./diff.js";
 import { stateDir } from "./paths.js";
 import { extractCss, extractText, parseSelector } from "./watch-html.js";
 import { feedValue, parseFeed } from "./watch-feed.js";
+import { dispatchNotification, type NotifyFormat } from "./watch-notify.js";
 
 export type WatchKind = "page" | "rss" | "release";
-export type ExtractMode = "text" | "css" | "json";
-export type Extract = { mode: ExtractMode; selector?: string; path?: string };
-export type ConditionOp = "changed" | "contains" | "not-contains" | "matches" | "gt" | "gte" | "lt" | "lte" | "eq" | "neq";
-export type Condition = { op: ConditionOp; value?: string; flags?: string };
-export type WatchEvent = { at: number; kind: "fired" | "error" | "baseline" | "hook-error"; summary: string; error?: string };
+export type ExtractMode = "text" | "css" | "json" | "network" | "js" | "snapshot" | "visual";
+export type Extract = {
+  mode: ExtractMode;
+  selector?: string;
+  path?: string;
+  networkPattern?: string;
+  threshold?: number;
+};
+export type ConditionOp =
+  | "changed" | "contains" | "not-contains" | "matches"
+  | "gt" | "gte" | "lt" | "lte" | "eq" | "neq"
+  | "increased" | "decreased" | "delta-gt" | "delta-gte" | "delta-lt" | "delta-lte"
+  | "present" | "missing";
+export type Condition = { op: ConditionOp; value?: string; flags?: string; percent?: boolean };
+export type WatchEventKind = "fired" | "error" | "baseline" | "hook-error" | "auth-expired" | "reauth";
+export type WatchEvent = { at: number; kind: WatchEventKind; summary: string; error?: string };
+export type WatchTier = "http-304" | "http" | "api-http" | "render" | "visual";
+export type AuthCheck = { selector?: string; text?: string; urlPattern?: string; loginUrlPattern?: string };
 
 export type Watch = {
   name: string;
@@ -25,8 +42,21 @@ export type Watch = {
   condition: Condition;
   everySeconds: number;
   render: boolean;
+  waitFor?: string;
+  script?: string;
+  auth?: string;
+  stateFile?: string;
+  profile?: string;
+  headers?: Record<string, string>;
+  authCheck?: AuthCheck;
+  autoReauth?: boolean;
+  confirmCount?: number;
+  pendingStreak?: number;
+  cooldownSeconds?: number;
   exec?: string;
   notify: boolean;
+  notifyUrl?: string;
+  notifyFormat?: NotifyFormat;
   cwd: string;
   enabled: boolean;
   createdAt: number;
@@ -36,6 +66,12 @@ export type Watch = {
   checkingUntil?: number;
   lastValue: string;
   lastHash: string;
+  etag?: string;
+  lastModified?: string;
+  discoveredApiUrl?: string;
+  discoveredApiMethod?: string;
+  lastTier?: WatchTier;
+  authExpired?: boolean;
   lastError?: string;
   lastErrorAt?: number;
   consecutiveErrors: number;
@@ -46,7 +82,18 @@ export type Watch = {
 
 export type WatchFile = { version: 1; watches: Watch[] };
 export type RenderFn = (url: string) => Promise<string>;
-export type WatchCheckOptions = { render?: RenderFn; now?: number };
+export type RenderContextFn = (opts: IsolatedRenderOptions) => Promise<IsolatedRenderResult>;
+export type CompareImagesFn = (prevB64: string, nextB64: string) => Promise<number>;
+export type ReauthFn = (authName: string) => Promise<void>;
+
+export type WatchCheckOptions = {
+  render?: RenderFn;
+  renderContext?: RenderContextFn;
+  compareImages?: CompareImagesFn;
+  reauth?: ReauthFn;
+  now?: number;
+};
+
 export type CheckOutcome = {
   name: string;
   kind: WatchKind;
@@ -60,6 +107,16 @@ export type CheckOutcome = {
   next: string;
   diff: string;
   error?: string;
+  authExpired?: boolean;
+  reauthenticated?: boolean;
+  tier?: WatchTier;
+  etag?: string;
+  lastModified?: string;
+  discoveredApiUrl?: string;
+  discoveredApiMethod?: string;
+  visualBase64?: string;
+  visualDiffRatio?: number;
+  suppressedBy?: "confirm" | "cooldown";
   nextCheckAt: number;
   backoffMs: number;
   retryAfterMs?: number;
@@ -77,7 +134,13 @@ export const MAX_INTERVAL_SECONDS = 30 * 24 * 3600;
 
 const PAGE_ACCEPT = "text/html,application/xhtml+xml,application/json;q=0.9,text/plain;q=0.8,*/*;q=0.5";
 const FEED_ACCEPT = "application/atom+xml,application/rss+xml,application/xml;q=0.9,text/xml;q=0.8,*/*;q=0.5";
-const CONDITION_OPS = new Set<ConditionOp>(["changed", "contains", "not-contains", "matches", "gt", "gte", "lt", "lte", "eq", "neq"]);
+const CONDITION_OPS = new Set<ConditionOp>([
+  "changed", "contains", "not-contains", "matches",
+  "gt", "gte", "lt", "lte", "eq", "neq",
+  "increased", "decreased", "delta-gt", "delta-gte", "delta-lt", "delta-lte",
+  "present", "missing",
+]);
+const EXTRACT_MODES = new Set<ExtractMode>(["text", "css", "json", "network", "js", "snapshot", "visual"]);
 const NUM_RE = /-?\d[\d,]*(?:\.\d+)?/;
 
 export const iso = (ms: number) => new Date(ms).toISOString();
@@ -85,6 +148,13 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export const watchFile = () => join(stateDir(), "watches.json");
 export const watchLockFile = () => join(stateDir(), "watches.lock");
+export const watchSchedulerLockFile = () => join(stateDir(), "watch-scheduler.lock");
+export const watchLogsDir = () => join(stateDir(), "watch-logs");
+export const watchCacheDir = () => join(stateDir(), "watch-cache");
+
+const safeFileSlug = (name: string) => name.replace(/[^a-zA-Z0-9_.-]+/g, "_").slice(0, 80) || "watch";
+const watchLogPath = (name: string) => join(watchLogsDir(), `${safeFileSlug(name)}.jsonl`);
+const watchVisualPath = (name: string) => join(watchCacheDir(), `${safeFileSlug(name)}.png`);
 
 // ---- values and conditions -----------------------------------------------------------------
 
@@ -110,6 +180,15 @@ function unquote(raw: string): string {
 export function parseCondition(raw: string): Condition {
   const s = raw.trim();
   if (!s || /^changed$/i.test(s)) return { op: "changed" };
+  if (/^increased$/i.test(s)) return { op: "increased" };
+  if (/^decreased$/i.test(s)) return { op: "decreased" };
+  if (/^present$/i.test(s)) return { op: "present" };
+  if (/^missing$/i.test(s)) return { op: "missing" };
+  const delta = /^delta\s*(>=|<=|>|<)\s*(-?\d+(?:\.\d+)?)\s*(%)?$/i.exec(s);
+  if (delta) {
+    const op: ConditionOp = delta[1] === ">" ? "delta-gt" : delta[1] === ">=" ? "delta-gte" : delta[1] === "<" ? "delta-lt" : "delta-lte";
+    return { op, value: delta[2], percent: delta[3] === "%" };
+  }
   if (/^(contains|not[-_]contains|matches)$/i.test(s)) throw new Error(`${s} needs a value`);
   const text = /^(not[-_]contains|contains|matches)\s+([\s\S]+)$/i.exec(s);
   if (text) {
@@ -137,10 +216,11 @@ export function parseCondition(raw: string): Condition {
       throw new Error(`${cmp[1]} needs a number, got "${value}"`);
     return { op, value };
   }
-  throw new Error(`invalid condition: ${raw}\nconditions: changed | contains "x" | not-contains "x" | matches /re/ | > 10 | < 5 | == 0`);
+  throw new Error(`invalid condition: ${raw}\nconditions: changed | contains "x" | not-contains "x" | matches /re/ | > 10 | < 5 | == 0 | increased | decreased | delta > 10% | present | missing`);
 }
 
 export function describeCondition(c: Condition): string {
+  const pct = c.percent ? "%" : "";
   switch (c.op) {
     case "changed": return "content changed";
     case "contains": return `contains "${c.value ?? ""}"`;
@@ -152,13 +232,30 @@ export function describeCondition(c: Condition): string {
     case "lte": return `<= ${c.value}`;
     case "eq": return `== ${c.value}`;
     case "neq": return `!= ${c.value}`;
+    case "increased": return "numeric value increased";
+    case "decreased": return "numeric value decreased";
+    case "delta-gt": return `delta > ${c.value}${pct}`;
+    case "delta-gte": return `delta >= ${c.value}${pct}`;
+    case "delta-lt": return `delta < ${c.value}${pct}`;
+    case "delta-lte": return `delta <= ${c.value}${pct}`;
+    case "present": return "became present";
+    case "missing": return "became missing";
   }
 }
 
-/** Does the condition hold for a value? `changed` is handled by shouldFire. */
+/** Does the condition hold for a single value? Pairwise ops (`changed`, `increased`, `delta-*`) are handled by shouldFire. */
 export function conditionHolds(c: Condition, value: string): boolean {
   switch (c.op) {
-    case "changed": return true;
+    case "changed":
+    case "increased":
+    case "decreased":
+    case "delta-gt":
+    case "delta-gte":
+    case "delta-lt":
+    case "delta-lte":
+      return true;
+    case "present": return value.trim().length > 0;
+    case "missing": return value.trim().length === 0;
     case "contains": return value.toLowerCase().includes((c.value ?? "").toLowerCase());
     case "not-contains": return !value.toLowerCase().includes((c.value ?? "").toLowerCase());
     case "matches": return new RegExp(c.value ?? "", c.flags ?? "").test(value);
@@ -185,6 +282,22 @@ export function addedLines(oldVal: string, newVal: string): string[] {
 export function shouldFire(kind: WatchKind, c: Condition, changed: boolean, oldVal: string, newVal: string): boolean {
   if (!changed) return false;
   if (c.op === "changed") return true;
+  if (c.op === "increased" || c.op === "decreased" || c.op.startsWith("delta-")) {
+    const prevN = firstNumber(oldVal);
+    const nextN = firstNumber(newVal);
+    if (prevN === undefined || nextN === undefined) return false;
+    const rawDelta = nextN - prevN;
+    if (c.op === "increased") return rawDelta > 0;
+    if (c.op === "decreased") return rawDelta < 0;
+    const metric = c.percent ? (prevN === 0 ? (rawDelta === 0 ? 0 : Math.sign(rawDelta) * Infinity) : (rawDelta / Math.abs(prevN)) * 100) : rawDelta;
+    const want = Number(c.value ?? 0);
+    if (!Number.isFinite(want)) return false;
+    if (c.op === "delta-gt") return metric > want;
+    if (c.op === "delta-gte") return metric >= want;
+    if (c.op === "delta-lt") return metric < want;
+    if (c.op === "delta-lte") return metric <= want;
+    return false;
+  }
   if (kind !== "page" && (c.op === "contains" || c.op === "not-contains" || c.op === "matches")) {
     return addedLines(oldVal, newVal).some((line) => conditionHolds(c, line));
   }
@@ -364,13 +477,20 @@ export function inferKind(source: string): WatchKind {
   return "page";
 }
 
-export function parseExtract(raw: string | undefined, kind: WatchKind): Extract {
+export function parseExtract(raw: string | undefined, kind: WatchKind, threshold?: number): Extract {
   const s = (raw ?? "text").trim();
   if (kind !== "page") {
     if (s && s !== "text") throw new Error("--extract applies to --kind page; feeds are watched as title — link lines");
     return { mode: "text" };
   }
   if (!s || s === "text") return { mode: "text" };
+  if (s === "snapshot") return { mode: "snapshot" };
+  if (s === "visual") return { mode: "visual", threshold: threshold ?? 0.02 };
+  if (s.startsWith("visual:")) {
+    const selector = s.slice(7).trim();
+    if (!selector) throw new Error("--extract visual: needs a CSS selector or omit the colon for full viewport");
+    return { mode: "visual", selector, threshold: threshold ?? 0.02 };
+  }
   if (s.startsWith("css:")) {
     const selector = s.slice(4).trim();
     if (!selector) throw new Error("--extract css: needs a selector");
@@ -383,7 +503,24 @@ export function parseExtract(raw: string | undefined, kind: WatchKind): Extract 
     parseJsonPath(path);
     return { mode: "json", path };
   }
-  throw new Error("--extract must be text, css:<selector> or json:<path>");
+  if (s.startsWith("js:")) {
+    const expr = s.slice(3).trim();
+    if (!expr) throw new Error("--extract js: needs an expression");
+    return { mode: "js", selector: expr };
+  }
+  if (s.startsWith("network:")) {
+    const rest = s.slice(8).trim();
+    if (!rest) throw new Error("--extract network: needs a URL glob (e.g. network:**/api/stats:data.count)");
+    // Allow pattern without path (`network:**/api/stats`) or with JSON path after a trailing `:path`
+    // Careful with `https://`: only split on `:` that isn't followed by `//` and isn't a port number.
+    const idx = rest.search(/:(?!\/\/|\d+(?:\/|$))/);
+    const networkPattern = idx >= 0 ? rest.slice(0, idx).trim() : rest;
+    const path = idx >= 0 ? rest.slice(idx + 1).trim() : undefined;
+    if (!networkPattern) throw new Error("--extract network: needs a URL glob");
+    if (path) parseJsonPath(path);
+    return { mode: "network", networkPattern, ...(path ? { path } : {}) };
+  }
+  throw new Error("--extract must be text, css:<selector>, json:<path>, network:<glob>[:<path>], js:<expr>, snapshot, or visual[:<selector>]");
 }
 
 export function deriveName(kind: WatchKind, source: string, extract: Extract): string {
@@ -397,11 +534,25 @@ export function deriveName(kind: WatchKind, source: string, extract: Extract): s
   }
   if (extract.mode === "css") base += `-css-${extract.selector}`;
   if (extract.mode === "json") base += `-json-${extract.path}`;
+  if (extract.mode === "network") base += `-net-${extract.path ?? extract.networkPattern}`;
+  if (extract.mode === "visual") base += `-visual${extract.selector ? `-${extract.selector}` : ""}`;
+  if (extract.mode === "js") base += `-js`;
+  if (extract.mode === "snapshot") base += `-snap`;
   base = base.toLowerCase().replace(/^www\./, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
   return (base || "watch").slice(0, 60);
 }
 
-// ---- state ---------------------------------------------------------------------------------
+/** Expand `$ENV_VAR` / `${ENV_VAR}` references inside header values at runtime so secrets stay out of watches.json. */
+export function expandHeaderTemplates(headers?: Record<string, string>): Record<string, string> {
+  if (!headers) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    out[k] = String(v).replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (_, a, b) => process.env[a || b] ?? "");
+  }
+  return out;
+}
+
+// ---- state & append-only JSONL history -----------------------------------------------------
 
 const emptyFile = (): WatchFile => ({ version: 1, watches: [] });
 
@@ -414,7 +565,7 @@ function backupCorrupt(path: string): string | undefined {
 
 function isEvent(raw: any): raw is WatchEvent {
   return !!raw && typeof raw === "object" && typeof raw.at === "number" && typeof raw.kind === "string"
-    && ["fired", "error", "baseline", "hook-error"].includes(raw.kind) && typeof raw.summary === "string"
+    && ["fired", "error", "baseline", "hook-error", "auth-expired", "reauth"].includes(raw.kind) && typeof raw.summary === "string"
     && (raw.error === undefined || typeof raw.error === "string");
 }
 
@@ -427,25 +578,30 @@ function normalizeWatch(raw: any): Watch | undefined {
   const source = typeof raw.source === "string" ? raw.source : "";
   if (!source) return undefined;
   const e = raw.extract;
-  if (!e || typeof e !== "object") return undefined;
-  const mode = e.mode;
-  if (mode !== "text" && mode !== "css" && mode !== "json") return undefined;
-  const extract: Extract = { mode };
-  if (mode === "css") {
+  if (!e || typeof e !== "object" || !EXTRACT_MODES.has(e.mode)) return undefined;
+  const extract: Extract = { mode: e.mode };
+  if (e.mode === "css") {
     if (typeof e.selector !== "string" || !e.selector) return undefined;
     try { parseSelector(e.selector); } catch { return undefined; }
     extract.selector = e.selector;
-  }
-  if (mode === "json") {
+  } else if (e.mode === "json") {
     if (typeof e.path !== "string" || !e.path) return undefined;
     try { parseJsonPath(e.path); } catch { return undefined; }
     extract.path = e.path;
+  } else if (e.mode === "network") {
+    if (typeof e.networkPattern !== "string" || !e.networkPattern) return undefined;
+    extract.networkPattern = e.networkPattern;
+    if (typeof e.path === "string" && e.path) extract.path = e.path;
+  } else if (e.mode === "js" || e.mode === "visual") {
+    if (typeof e.selector === "string" && e.selector) extract.selector = e.selector;
+    if (typeof e.threshold === "number" && Number.isFinite(e.threshold)) extract.threshold = e.threshold;
   }
   const c = raw.condition;
   if (!c || typeof c !== "object" || !CONDITION_OPS.has(c.op)) return undefined;
   const condition: Condition = { op: c.op };
   if (typeof c.value === "string") condition.value = c.value;
   if (typeof c.flags === "string") condition.flags = c.flags;
+  if (c.percent === true) condition.percent = true;
   if ((condition.op === "contains" || condition.op === "not-contains") && !condition.value) return undefined;
   if (condition.op === "matches") {
     try { new RegExp(condition.value ?? "", condition.flags ?? ""); } catch { return undefined; }
@@ -458,8 +614,21 @@ function normalizeWatch(raw: any): Watch | undefined {
     repo: typeof raw.repo === "string" ? raw.repo : undefined,
     extract, condition, everySeconds,
     render: !!raw.render,
+    waitFor: typeof raw.waitFor === "string" && raw.waitFor ? raw.waitFor : undefined,
+    script: typeof raw.script === "string" && raw.script ? raw.script : undefined,
+    auth: typeof raw.auth === "string" && raw.auth ? raw.auth : undefined,
+    stateFile: typeof raw.stateFile === "string" && raw.stateFile ? raw.stateFile : undefined,
+    profile: typeof raw.profile === "string" && raw.profile ? raw.profile : undefined,
+    headers: raw.headers && typeof raw.headers === "object" && !Array.isArray(raw.headers) ? raw.headers : undefined,
+    authCheck: raw.authCheck && typeof raw.authCheck === "object" ? raw.authCheck : undefined,
+    autoReauth: !!raw.autoReauth || undefined,
+    confirmCount: Number.isFinite(raw.confirmCount) && Number(raw.confirmCount) > 1 ? Math.round(Number(raw.confirmCount)) : undefined,
+    pendingStreak: Number.isFinite(raw.pendingStreak) && Number(raw.pendingStreak) > 0 ? Math.round(Number(raw.pendingStreak)) : undefined,
+    cooldownSeconds: Number.isFinite(raw.cooldownSeconds) && Number(raw.cooldownSeconds) > 0 ? Math.round(Number(raw.cooldownSeconds)) : undefined,
     exec: typeof raw.exec === "string" && raw.exec.trim() ? raw.exec : undefined,
     notify: !!raw.notify,
+    notifyUrl: typeof raw.notifyUrl === "string" && raw.notifyUrl ? raw.notifyUrl : undefined,
+    notifyFormat: typeof raw.notifyFormat === "string" ? raw.notifyFormat as NotifyFormat : undefined,
     cwd: typeof raw.cwd === "string" && raw.cwd ? raw.cwd : process.cwd(),
     enabled: raw.enabled !== false,
     createdAt: Number.isFinite(raw.createdAt) ? Number(raw.createdAt) : Date.now(),
@@ -469,6 +638,12 @@ function normalizeWatch(raw: any): Watch | undefined {
     checkingUntil: Number.isFinite(raw.checkingUntil) ? Number(raw.checkingUntil) : undefined,
     lastValue: typeof raw.lastValue === "string" ? raw.lastValue : "",
     lastHash: typeof raw.lastHash === "string" ? raw.lastHash : "",
+    etag: typeof raw.etag === "string" ? raw.etag : undefined,
+    lastModified: typeof raw.lastModified === "string" ? raw.lastModified : undefined,
+    discoveredApiUrl: typeof raw.discoveredApiUrl === "string" ? raw.discoveredApiUrl : undefined,
+    discoveredApiMethod: typeof raw.discoveredApiMethod === "string" ? raw.discoveredApiMethod : undefined,
+    lastTier: typeof raw.lastTier === "string" ? raw.lastTier as WatchTier : undefined,
+    authExpired: !!raw.authExpired || undefined,
     lastError: typeof raw.lastError === "string" ? raw.lastError : undefined,
     lastErrorAt: Number.isFinite(raw.lastErrorAt) ? Number(raw.lastErrorAt) : undefined,
     consecutiveErrors: Number.isFinite(raw.consecutiveErrors) ? Math.max(0, Number(raw.consecutiveErrors)) : 0,
@@ -524,8 +699,6 @@ export function writeWatchFile(file: WatchFile) {
     fd = undefined;
     try { renameSync(tmp, path); }
     catch (e: any) {
-      // Windows may refuse to replace an existing file with rename; this fallback is not atomic,
-      // but the temp file is already fully written and the window is tiny.
       if (process.platform === "win32" && (e?.code === "EEXIST" || e?.code === "EPERM")) {
         rmSync(path, { force: true });
         renameSync(tmp, path);
@@ -537,19 +710,49 @@ export function writeWatchFile(file: WatchFile) {
   }
 }
 
+export type WatchHistoryRow = {
+  at: number;
+  kind: WatchEventKind | "sample";
+  value?: string;
+  tier?: WatchTier;
+  diff?: string;
+  error?: string;
+};
+
+function appendWatchHistory(name: string, row: WatchHistoryRow) {
+  try {
+    mkdirSync(watchLogsDir(), { recursive: true });
+    appendFileSync(watchLogPath(name), JSON.stringify(row) + "\n", { mode: 0o600 });
+  } catch { /* non-fatal */ }
+}
+
+export function readWatchHistory(name: string, limit = 50): WatchHistoryRow[] {
+  const p = watchLogPath(name);
+  if (!existsSync(p)) return [];
+  const lines = readFileSync(p, "utf8").trim().split("\n").filter(Boolean);
+  const out: WatchHistoryRow[] = [];
+  for (let i = Math.max(0, lines.length - limit); i < lines.length; i++) {
+    try { out.push(JSON.parse(lines[i])); } catch { /* skip corrupt line */ }
+  }
+  return out.reverse();
+}
+
 function pidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; }
   catch (e: any) { return e?.code === "EPERM"; }
 }
 
-function lockIsStale(path: string): boolean {
+function lockIsStale(path: string, maxAgeMs = 60_000): boolean {
   try {
     const raw = JSON.parse(readFileSync(path, "utf8"));
-    if (typeof raw?.pid === "number" && pidAlive(raw.pid)) return false;
+    if (typeof raw?.pid === "number" && pidAlive(raw.pid)) {
+      if (typeof raw?.until === "number" && Date.now() > raw.until) return true;
+      return false;
+    }
     return true;
   } catch {
-    try { return Date.now() - statSync(path).mtimeMs > 60_000; }
+    try { return Date.now() - statSync(path).mtimeMs > maxAgeMs; }
     catch { return true; }
   }
 }
@@ -598,17 +801,48 @@ export function hasEnabledWatches(): boolean {
   catch { return false; }
 }
 
-// ---- fetching ------------------------------------------------------------------------------
+// ---- auth resolution + fetching ------------------------------------------------------------
 
 export class WatchFetchError extends Error {
   status?: number;
   retryAfterMs?: number;
-  constructor(message: string, opts: { status?: number; retryAfterMs?: number } = {}) {
+  authExpired?: boolean;
+  constructor(message: string, opts: { status?: number; retryAfterMs?: number; authExpired?: boolean } = {}) {
     super(message);
     this.name = "WatchFetchError";
     this.status = opts.status;
     this.retryAfterMs = opts.retryAfterMs;
+    this.authExpired = opts.authExpired;
   }
+}
+
+export function resolveWatchAuth(w: Watch): { state?: SavedState; headers: Record<string, string>; hasAuth: boolean } {
+  const headers: Record<string, string> = {};
+  let state: SavedState | undefined;
+  let hasAuth = false;
+  if (w.auth) {
+    const entry = getVaultEntry(w.auth);
+    if (entry.headers) Object.assign(headers, entry.headers);
+    if (entry.state) state = entry.state;
+    hasAuth = true;
+  }
+  if (w.stateFile) {
+    const abs = resolvePath(w.cwd, w.stateFile);
+    const parsed = JSON.parse(readFileSync(abs, "utf8"));
+    state = {
+      version: parsed.version ?? 1,
+      savedAt: parsed.savedAt ?? "",
+      cookies: [...(state?.cookies ?? []), ...(parsed.cookies ?? [])],
+      origins: [...(state?.origins ?? []), ...(parsed.origins ?? [])],
+    };
+    hasAuth = true;
+  }
+  const expanded = expandHeaderTemplates(w.headers);
+  if (Object.keys(expanded).length) {
+    Object.assign(headers, expanded);
+    if (Object.keys(expanded).some((k) => /^(authorization|cookie|x-api-key)$/i.test(k))) hasAuth = true;
+  }
+  return { state, headers, hasAuth };
 }
 
 function retryAfter(value: string | null): number | undefined {
@@ -619,15 +853,48 @@ function retryAfter(value: string | null): number | undefined {
   return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
 }
 
-async function fetchBody(url: string, accept: string, timeoutMs = 20_000) {
+type FetchBodyResult = {
+  notModified?: boolean;
+  body: string;
+  contentType: string;
+  finalUrl: string;
+  status: number;
+  etag?: string;
+  lastModified?: string;
+};
+
+async function fetchBody(
+  url: string,
+  accept: string,
+  opts: { headers?: Record<string, string>; etag?: string; lastModified?: string; timeoutMs?: number } = {},
+): Promise<FetchBodyResult> {
+  const timeoutMs = opts.timeoutMs ?? 20_000;
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
+  const reqHeaders: Record<string, string> = {
+    Accept: accept,
+    "User-Agent": "Mozilla/5.0 (compatible; monad-browser-watch/0.3)",
+    ...(opts.headers ?? {}),
+  };
+  if (opts.etag) reqHeaders["If-None-Match"] = opts.etag;
+  if (opts.lastModified) reqHeaders["If-Modified-Since"] = opts.lastModified;
+
   try {
-    const res = await fetch(url, {
-      headers: { Accept: accept, "User-Agent": "monad-browser watch" },
-      redirect: "follow",
-      signal: ac.signal,
-    });
+    const res = await fetch(url, { headers: reqHeaders, redirect: "follow", signal: ac.signal });
+    if (res.status === 304) {
+      if (res.body) await res.body.cancel().catch(() => {});
+      return {
+        notModified: true, body: "", contentType: "", finalUrl: res.url || url, status: 304,
+        etag: res.headers.get("etag") ?? opts.etag,
+        lastModified: res.headers.get("last-modified") ?? opts.lastModified,
+      };
+    }
+    if (res.status === 401 || res.status === 403) {
+      if (res.body) await res.body.cancel().catch(() => {});
+      throw new WatchFetchError(`HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""} (authentication expired or forbidden)`, {
+        status: res.status, authExpired: true,
+      });
+    }
     if (!res.ok) {
       if (res.body) await res.body.cancel().catch(() => {});
       throw new WatchFetchError(`HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`, {
@@ -660,6 +927,8 @@ async function fetchBody(url: string, accept: string, timeoutMs = 20_000) {
       contentType: (res.headers.get("content-type") ?? "").toLowerCase(),
       finalUrl: res.url || url,
       status: res.status,
+      etag: res.headers.get("etag") ?? undefined,
+      lastModified: res.headers.get("last-modified") ?? undefined,
     };
   } catch (e: any) {
     if (e instanceof WatchFetchError) throw e;
@@ -670,45 +939,242 @@ async function fetchBody(url: string, accept: string, timeoutMs = 20_000) {
   }
 }
 
-export async function fetchWatchValue(w: Watch, opts: WatchCheckOptions = {}): Promise<string> {
-  if (w.kind === "page" && w.render) {
+function checkHttpAuthGuard(w: Watch, finalUrl: string, body: string, hasAuth: boolean) {
+  const ac = w.authCheck;
+  if (ac) {
+    if (ac.urlPattern && !matchGlob(finalUrl, ac.urlPattern)) {
+      throw new WatchFetchError(`redirected to ${finalUrl} (expected ${ac.urlPattern})`, { authExpired: true });
+    }
+    if (ac.loginUrlPattern && matchGlob(finalUrl, ac.loginUrlPattern)) {
+      throw new WatchFetchError(`redirected to login page: ${finalUrl}`, { authExpired: true });
+    }
+    if (ac.text && !body.includes(ac.text)) {
+      throw new WatchFetchError(`auth check text missing: "${ac.text}"`, { authExpired: true });
+    }
+    if (ac.selector) {
+      try { extractCss(body, ac.selector); }
+      catch { throw new WatchFetchError(`auth check selector missing: ${ac.selector}`, { authExpired: true }); }
+    }
+    return;
+  }
+  if (hasAuth) {
+    try {
+      const origPath = new URL(w.source).pathname.toLowerCase();
+      const curPath = new URL(finalUrl).pathname.toLowerCase();
+      if (origPath !== curPath && /\/(login|signin|sign-in|auth\/login|sso|oauth\/authorize)(\/|$)/i.test(curPath)) {
+        throw new WatchFetchError(`redirected to login page (${finalUrl})`, { authExpired: true });
+      }
+    } catch (e) {
+      if (e instanceof WatchFetchError) throw e;
+    }
+  }
+}
+
+type FetchResult = {
+  value: string;
+  tier: WatchTier;
+  unchanged304?: boolean;
+  etag?: string;
+  lastModified?: string;
+  discoveredApiUrl?: string;
+  discoveredApiMethod?: string;
+  visualBase64?: string;
+  visualDiffRatio?: number;
+};
+
+function needsBrowserRender(w: Watch): boolean {
+  return w.render || w.extract.mode === "js" || w.extract.mode === "snapshot" || w.extract.mode === "visual" || !!w.waitFor || !!w.script;
+}
+
+async function fetchWatchDetailed(w: Watch, opts: WatchCheckOptions = {}): Promise<FetchResult> {
+  const { state, headers, hasAuth } = resolveWatchAuth(w);
+  const attachCookie = (targetUrl: string) => {
+    const h = { ...headers };
+    if (!h.Cookie && !h.cookie && state) {
+      const cookie = cookieHeaderForUrl(state, targetUrl);
+      if (cookie) h.Cookie = cookie;
+    }
+    return h;
+  };
+
+  // Tier 2: Network API watch — try previously discovered JSON API over direct authenticated HTTP first (~50ms)!
+  if (w.kind === "page" && w.extract.mode === "network" && w.discoveredApiUrl && !w.render) {
+    try {
+      const res = await fetchBody(w.discoveredApiUrl, "application/json, text/plain;q=0.8, */*;q=0.5", {
+        headers: attachCookie(w.discoveredApiUrl),
+        etag: w.etag,
+        lastModified: w.lastModified,
+      });
+      if (res.notModified) {
+        return { value: w.lastValue, tier: "http-304", unchanged304: true, etag: res.etag, lastModified: res.lastModified };
+      }
+      const val = w.extract.path ? truncateBytes(extractJson(res.body, w.extract.path), MAX_VALUE_BYTES) : normalizeValue(res.body);
+      return { value: val, tier: "api-http", etag: res.etag, lastModified: res.lastModified };
+    } catch {
+      // Fall through to Tier 3 isolated Chrome render to rediscover / refresh via full page!
+    }
+  }
+
+  // Tier 3: Isolated BrowserContext Chrome render (full live DOM, Shadow DOM, wait-for, script, network capture, visual diff)
+  if (w.kind === "page" && (needsBrowserRender(w) || w.extract.mode === "network")) {
+    const scriptSrc = w.script ? readFileSync(resolvePath(w.cwd, w.script), "utf8") : undefined;
+    if (opts.renderContext) {
+      const r = await opts.renderContext({
+        url: w.source,
+        cookies: state?.cookies,
+        origins: state?.origins,
+        headers,
+        waitFor: w.waitFor,
+        extractMode: w.extract.mode === "json" ? "html" : w.extract.mode,
+        selector: w.extract.selector,
+        jsonPath: w.extract.path,
+        networkPattern: w.extract.networkPattern,
+        script: scriptSrc,
+        authCheck: w.authCheck,
+      });
+      if (r.authExpired) {
+        throw new WatchFetchError(r.authReason ?? "authentication expired", { status: r.status, authExpired: true });
+      }
+      if (w.extract.mode === "visual") {
+        const nextB64 = r.screenshotBase64 ?? "";
+        if (!nextB64) throw new WatchFetchError("visual watch captured an empty screenshot");
+        const digest = hashValue(nextB64).slice(0, 12);
+        const cachePath = watchVisualPath(w.name);
+        let diffRatio = 1;
+        if (existsSync(cachePath)) {
+          const prevB64 = readFileSync(cachePath).toString("base64");
+          if (prevB64 === nextB64) {
+            diffRatio = 0;
+          } else if (opts.compareImages) {
+            diffRatio = await opts.compareImages(prevB64, nextB64);
+          }
+        }
+        const threshold = w.extract.threshold ?? 0.02;
+        const val = diffRatio < threshold && w.lastValue ? w.lastValue : `visual:${digest} (diff ${(diffRatio * 100).toFixed(1)}%)`;
+        return { value: val, tier: "visual", visualBase64: nextB64, visualDiffRatio: diffRatio };
+      }
+      if (w.extract.mode === "network") {
+        const body = r.networkBody ?? "";
+        const val = w.extract.path ? truncateBytes(extractJson(body, w.extract.path), MAX_VALUE_BYTES) : normalizeValue(body);
+        return {
+          value: val, tier: "render",
+          discoveredApiUrl: r.networkUrl, discoveredApiMethod: r.networkMethod,
+        };
+      }
+      if (w.extract.mode === "css" || w.extract.mode === "js" || w.extract.mode === "snapshot") {
+        return { value: normalizeValue(r.value ?? ""), tier: "render" };
+      }
+      if (w.extract.mode === "json") {
+        const raw = r.html ?? "";
+        const cleaned = raw.replace(/^[\s\S]*?<pre[^>]*>([\s\S]*?)<\/pre>[\s\S]*$/i, "$1");
+        return { value: truncateBytes(extractJson(cleaned, w.extract.path!), MAX_VALUE_BYTES), tier: "render" };
+      }
+      const html = r.html ?? "";
+      if (!html.trim() && !(r.value ?? "").trim()) throw new WatchFetchError("rendered page is empty");
+      return { value: normalizeValue(html ? extractText(html, "text/html") : (r.value ?? "")), tier: "render" };
+    }
+    // Legacy render(url) callback fallback (preserves unit test / custom caller compatibility)
     if (!opts.render) throw new WatchFetchError("this watcher needs --render, but no browser is available");
     const html = await opts.render(w.source);
     if (!html.trim()) throw new WatchFetchError("rendered page is empty");
-    if (w.extract.mode === "css") return normalizeValue(extractCss(html, w.extract.selector!));
-    if (w.extract.mode === "json") return truncateBytes(extractJson(html, w.extract.path!), MAX_VALUE_BYTES);
-    return normalizeValue(extractText(html, "text/html"));
+    if (w.extract.mode === "css") return { value: normalizeValue(extractCss(html, w.extract.selector!)), tier: "render" };
+    if (w.extract.mode === "json") return { value: truncateBytes(extractJson(html, w.extract.path!), MAX_VALUE_BYTES), tier: "render" };
+    return { value: normalizeValue(extractText(html, "text/html")), tier: "render" };
   }
-  const res = await fetchBody(w.source, w.kind === "page" ? PAGE_ACCEPT : FEED_ACCEPT);
-  if (w.kind === "rss" || w.kind === "release") return normalizeValue(feedValue(parseFeed(res.body)));
-  if (w.extract.mode === "css") return normalizeValue(extractCss(res.body, w.extract.selector!));
-  if (w.extract.mode === "json") return truncateBytes(extractJson(res.body, w.extract.path!), MAX_VALUE_BYTES);
-  return normalizeValue(extractText(res.body, res.contentType));
+
+  // Tier 1: Direct authenticated HTTP + ETag / Last-Modified conditional request (zero Chrome!)
+  const res = await fetchBody(w.source, w.kind === "page" ? PAGE_ACCEPT : FEED_ACCEPT, {
+    headers: attachCookie(w.source),
+    etag: w.lastHash ? w.etag : undefined,
+    lastModified: w.lastHash ? w.lastModified : undefined,
+  });
+  if (res.notModified) {
+    return { value: w.lastValue, tier: "http-304", unchanged304: true, etag: res.etag, lastModified: res.lastModified };
+  }
+  checkHttpAuthGuard(w, res.finalUrl, res.body, hasAuth);
+  if (w.kind === "rss" || w.kind === "release") {
+    return { value: normalizeValue(feedValue(parseFeed(res.body))), tier: "http", etag: res.etag, lastModified: res.lastModified };
+  }
+  if (w.extract.mode === "css") {
+    return { value: normalizeValue(extractCss(res.body, w.extract.selector!)), tier: "http", etag: res.etag, lastModified: res.lastModified };
+  }
+  if (w.extract.mode === "json") {
+    return { value: truncateBytes(extractJson(res.body, w.extract.path!), MAX_VALUE_BYTES), tier: "http", etag: res.etag, lastModified: res.lastModified };
+  }
+  return { value: normalizeValue(extractText(res.body, res.contentType)), tier: "http", etag: res.etag, lastModified: res.lastModified };
+}
+
+export async function fetchWatchValue(w: Watch, opts: WatchCheckOptions = {}): Promise<string> {
+  return (await fetchWatchDetailed(w, opts)).value;
 }
 
 // ---- checking and state updates ------------------------------------------------------------
 
-function errorOutcome(w: Watch, at: number, message: string): CheckOutcome {
+function errorOutcome(w: Watch, at: number, message: string, authExpired = false): CheckOutcome {
   const delay = backoffMs(w.everySeconds * 1000, w.consecutiveErrors + 1);
   return {
     name: w.name, kind: w.kind, source: w.source, condition: w.condition, at,
     ok: false, fired: false, changed: false, previous: w.lastValue, next: "", diff: "",
-    error: message, nextCheckAt: at + delay, backoffMs: delay,
+    error: message, authExpired, nextCheckAt: at + delay, backoffMs: delay,
   };
 }
 
 export async function checkWatch(w: Watch, opts: WatchCheckOptions = {}): Promise<CheckOutcome> {
   const at = opts.now ?? Date.now();
+  let reauthenticated = false;
+  const runFetch = async (): Promise<FetchResult> => {
+    try {
+      return await fetchWatchDetailed(w, opts);
+    } catch (e: any) {
+      // Automatic re-authentication when session expired and vault credentials + autoReauth are enabled!
+      if (e?.authExpired && w.autoReauth && w.auth && opts.reauth && !reauthenticated) {
+        reauthenticated = true;
+        await opts.reauth(w.auth);
+        return await fetchWatchDetailed(w, opts);
+      }
+      throw e;
+    }
+  };
   try {
-    const next = await fetchWatchValue(w, opts);
+    const res = await runFetch();
+    const next = res.value;
     const nextHash = hashValue(next);
     const first = !w.lastHash;
-    const changed = !first && nextHash !== w.lastHash;
-    const fired = !first && shouldFire(w.kind, w.condition, changed, w.lastValue, next);
+    const changed = !first && !res.unchanged304 && nextHash !== w.lastHash;
+    let fired = !first && shouldFire(w.kind, w.condition, changed, w.lastValue, next);
+    let suppressedBy: "confirm" | "cooldown" | undefined;
+
+    // Anti-flapping: --confirm N requires N consecutive ticks meeting the condition.
+    if (!first && (w.confirmCount ?? 1) > 1) {
+      const condActive = w.condition.op === "changed" ? changed : (changed ? fired : conditionHolds(w.condition, next));
+      const streak = condActive ? (w.pendingStreak ?? 0) + 1 : 0;
+      if (condActive && streak < (w.confirmCount ?? 1)) {
+        fired = false;
+        suppressedBy = "confirm";
+      } else if (condActive && streak >= (w.confirmCount ?? 1) && (w.pendingStreak ?? 0) < (w.confirmCount ?? 1)) {
+        fired = true;
+      }
+    }
+
+    // Anti-flapping: --cooldown suppresses repeat fires within cooldownSeconds.
+    if (fired && w.cooldownSeconds && w.lastFiredAt && (at - w.lastFiredAt) < w.cooldownSeconds * 1000) {
+      fired = false;
+      suppressedBy = "cooldown";
+    }
+
     return {
       name: w.name, kind: w.kind, source: w.source, condition: w.condition, at,
       ok: true, fired, changed, previous: w.lastValue, next,
       diff: fired ? diffValues(w.kind, w.lastValue, next) : "",
+      tier: res.tier,
+      etag: res.etag,
+      lastModified: res.lastModified,
+      discoveredApiUrl: res.discoveredApiUrl,
+      discoveredApiMethod: res.discoveredApiMethod,
+      visualBase64: res.visualBase64,
+      visualDiffRatio: res.visualDiffRatio,
+      reauthenticated,
+      suppressedBy,
       nextCheckAt: at + w.everySeconds * 1000, backoffMs: 0,
     };
   } catch (e: any) {
@@ -717,7 +1183,9 @@ export async function checkWatch(w: Watch, opts: WatchCheckOptions = {}): Promis
     return {
       name: w.name, kind: w.kind, source: w.source, condition: w.condition, at,
       ok: false, fired: false, changed: false, previous: w.lastValue, next: "", diff: "",
-      error: e?.message ?? String(e), nextCheckAt: at + delay, backoffMs: delay, retryAfterMs: e?.retryAfterMs,
+      error: e?.message ?? String(e),
+      authExpired: !!e?.authExpired,
+      nextCheckAt: at + delay, backoffMs: delay, retryAfterMs: e?.retryAfterMs,
     };
   }
 }
@@ -727,8 +1195,14 @@ function addEvent(w: Watch, event: WatchEvent) {
   if (w.events.length > MAX_EVENTS) w.events.length = MAX_EVENTS;
 }
 
-/** Persist one check result: baseline, value, fire counters, error/backoff and logs. */
+/** Persist one check result: baseline, value, ETag, discovered API, visual cache, fire counters, error/backoff and JSONL logs. */
 export async function applyOutcome(outcome: CheckOutcome): Promise<Watch | undefined> {
+  if (outcome.ok && outcome.visualBase64) {
+    try {
+      mkdirSync(watchCacheDir(), { recursive: true });
+      writeFileSync(watchVisualPath(outcome.name), Buffer.from(outcome.visualBase64, "base64"), { mode: 0o600 });
+    } catch { /* non-fatal */ }
+  }
   return mutateWatchFile((file) => {
     const w = file.watches.find((x) => x.name === outcome.name);
     if (!w) return undefined;
@@ -740,22 +1214,44 @@ export async function applyOutcome(outcome: CheckOutcome): Promise<Watch | undef
       w.lastError = truncateBytes(outcome.error ?? "check failed", 512);
       w.lastErrorAt = outcome.at;
       w.nextCheckAt = outcome.nextCheckAt;
-      addEvent(w, { at: outcome.at, kind: "error", summary: "", error: w.lastError });
+      w.authExpired = outcome.authExpired || undefined;
+      const kind: WatchEventKind = outcome.authExpired ? "auth-expired" : "error";
+      addEvent(w, { at: outcome.at, kind, summary: "", error: w.lastError });
+      appendWatchHistory(w.name, { at: outcome.at, kind, error: w.lastError });
       return w;
     }
     const first = !w.lastHash;
     w.consecutiveErrors = 0;
     w.lastError = undefined;
     w.lastErrorAt = undefined;
+    w.authExpired = undefined;
+    w.lastTier = outcome.tier;
+    if (outcome.etag !== undefined) w.etag = outcome.etag;
+    if (outcome.lastModified !== undefined) w.lastModified = outcome.lastModified;
+    if (outcome.discoveredApiUrl) w.discoveredApiUrl = outcome.discoveredApiUrl;
+    if (outcome.discoveredApiMethod) w.discoveredApiMethod = outcome.discoveredApiMethod;
+    if (outcome.suppressedBy === "confirm") {
+      w.pendingStreak = (w.pendingStreak ?? 0) + 1;
+    } else if (outcome.fired || !outcome.changed) {
+      w.pendingStreak = undefined;
+    }
     w.lastValue = truncateBytes(outcome.next, MAX_VALUE_BYTES);
     w.lastHash = hashValue(w.lastValue);
     w.nextCheckAt = outcome.nextCheckAt;
+    if (outcome.reauthenticated) {
+      addEvent(w, { at: outcome.at, kind: "reauth", summary: `auto re-authenticated via vault "${w.auth}"` });
+    }
     if (first) {
       addEvent(w, { at: outcome.at, kind: "baseline", summary: "baseline set" });
+      appendWatchHistory(w.name, { at: outcome.at, kind: "baseline", value: w.lastValue, tier: outcome.tier });
     } else if (outcome.fired) {
       w.lastFiredAt = outcome.at;
       w.totalFires += 1;
-      addEvent(w, { at: outcome.at, kind: "fired", summary: truncateBytes(outcome.diff, 4096) });
+      const summary = truncateBytes(outcome.diff, 4096);
+      addEvent(w, { at: outcome.at, kind: "fired", summary });
+      appendWatchHistory(w.name, { at: outcome.at, kind: "fired", value: w.lastValue, diff: summary, tier: outcome.tier });
+    } else if (outcome.changed) {
+      appendWatchHistory(w.name, { at: outcome.at, kind: "sample", value: w.lastValue, tier: outcome.tier });
     }
     for (const err of outcome.hookErrors ?? []) {
       w.lastError = truncateBytes(`hook: ${err}`, 512);
@@ -768,7 +1264,13 @@ export async function applyOutcome(outcome: CheckOutcome): Promise<Watch | undef
 
 export async function checkAndApply(w: Watch, opts: WatchCheckOptions = {}): Promise<CheckOutcome> {
   const outcome = await checkWatch(w, opts);
-  if (outcome.fired) outcome.hookErrors = await runHooks(w, outcome);
+  if (outcome.fired) {
+    outcome.hookErrors = await runHooks(w, outcome);
+  } else if (outcome.authExpired && !w.authExpired && w.notify) {
+    // Notify once on transition into auth-expired so user knows to refresh 2FA/SSO session!
+    try { await runNotify(w, outcome, w.notifyUrl ?? notifyUrl(), "auth-expired"); }
+    catch (e: any) { outcome.hookErrors = [`notify: ${e?.message ?? e}`]; }
+  }
   await applyOutcome(outcome);
   return outcome;
 }
@@ -836,7 +1338,7 @@ export async function checkWatches(target: string, opts: WatchCheckOptions = {})
   const outcomes = await mapLimit(claim.claimed, 4, async (w) => {
     try { return await checkAndApply(w, opts); }
     catch (e: any) {
-      const failed = errorOutcome(w, Date.now(), e?.message ?? String(e));
+      const failed = errorOutcome(w, Date.now(), e?.message ?? String(e), !!e?.authExpired);
       await applyOutcome(failed).catch(() => {});
       return failed;
     }
@@ -849,7 +1351,7 @@ export async function checkWatches(target: string, opts: WatchCheckOptions = {})
   };
 }
 
-// ---- adding and removing -------------------------------------------------------------------
+// ---- adding, testing, editing, pausing, resuming and removing ------------------------------
 
 export type AddWatchOptions = {
   source: string;
@@ -859,35 +1361,86 @@ export type AddWatchOptions = {
   every: string;
   name?: string;
   render?: boolean;
+  waitFor?: string;
+  script?: string;
+  auth?: string;
+  stateFile?: string;
+  profile?: string;
+  headers?: Record<string, string>;
+  authCheck?: AuthCheck;
+  autoReauth?: boolean;
+  confirmCount?: number;
+  cooldown?: string;
+  threshold?: number;
   exec?: string;
   notify?: boolean;
+  notifyUrl?: string;
+  notifyFormat?: NotifyFormat;
   cwd?: string;
 };
 
-export async function addWatch(opts: AddWatchOptions, checkOpts: WatchCheckOptions = {}): Promise<{ watch: Watch; outcome: CheckOutcome }> {
+function buildWatchDraft(opts: AddWatchOptions): Watch {
   const everySeconds = Math.round(parseDuration(opts.every) / 1000);
   const kind = opts.kind ?? inferKind(opts.source);
   const repo = kind === "release" ? normalizeRepo(opts.source) : undefined;
   const source = repo ? releasesFeedUrl(repo) : normalizeHttpUrl(opts.source);
-  const extract = parseExtract(opts.extract, kind);
+  const extract = parseExtract(opts.extract, kind, opts.threshold);
   const condition = parseCondition(opts.condition ?? "changed");
   if (kind !== "page" && opts.render) throw new Error("--render only applies to --kind page");
+  if (opts.auth && !hasVaultEntry(opts.auth)) throw new Error(`no auth profile named "${opts.auth}" — create one with \`mb auth capture ${opts.auth} <url>\` or \`mb auth save\``);
+  if (opts.stateFile && !existsSync(resolvePath(opts.cwd || process.cwd(), opts.stateFile))) {
+    throw new Error(`state file not found: ${opts.stateFile}`);
+  }
+  if (opts.script && !existsSync(resolvePath(opts.cwd || process.cwd(), opts.script))) {
+    throw new Error(`script file not found: ${opts.script}`);
+  }
   if (opts.exec !== undefined) {
     const argv = splitCommand(opts.exec);
     if (!argv.length) throw new Error("--exec command is empty");
   }
-  if (opts.notify && !notifyUrl()) throw new Error("--notify needs MONAD_WATCH_NOTIFY_URL or watchNotifyUrl in config");
+  const hasNotifyTarget = !!opts.notifyUrl || !!notifyUrl();
+  if (opts.notify && !hasNotifyTarget) throw new Error("--notify needs MONAD_WATCH_NOTIFY_URL, watchNotifyUrl in config, or --notify <url|os>");
   const requested = opts.name?.trim();
   if (requested) validateName(requested);
+  const cooldownSeconds = opts.cooldown ? Math.round(parseDuration(opts.cooldown) / 1000) : undefined;
+  const confirmCount = opts.confirmCount && opts.confirmCount > 1 ? Math.round(opts.confirmCount) : undefined;
   const now = Date.now();
   const baseName = requested || deriveName(kind, source, extract);
-  const w: Watch = {
+  return {
     name: baseName, kind, source, repo, extract, condition, everySeconds,
-    render: !!opts.render, exec: opts.exec?.trim() || undefined, notify: !!opts.notify,
+    render: !!opts.render,
+    waitFor: opts.waitFor?.trim() || undefined,
+    script: opts.script?.trim() || undefined,
+    auth: opts.auth?.trim() || undefined,
+    stateFile: opts.stateFile?.trim() || undefined,
+    profile: opts.profile?.trim() || undefined,
+    headers: opts.headers && Object.keys(opts.headers).length ? opts.headers : undefined,
+    authCheck: opts.authCheck,
+    autoReauth: !!opts.autoReauth || undefined,
+    confirmCount,
+    cooldownSeconds,
+    exec: opts.exec?.trim() || undefined,
+    notify: !!opts.notify || !!opts.notifyUrl,
+    notifyUrl: opts.notifyUrl?.trim() || undefined,
+    notifyFormat: opts.notifyFormat,
     cwd: opts.cwd || process.cwd(), enabled: true, createdAt: now, updatedAt: now,
     nextCheckAt: now + WATCH_LEASE_MS, checkingUntil: now + WATCH_LEASE_MS,
     lastValue: "", lastHash: "", consecutiveErrors: 0, totalFires: 0, events: [],
   };
+}
+
+/** Dry-run a watch configuration without modifying watches.json. */
+export async function testWatch(opts: Omit<AddWatchOptions, "every"> & { every?: string }, checkOpts: WatchCheckOptions = {}): Promise<{ watch: Watch; outcome: CheckOutcome; ms: number }> {
+  const w = buildWatchDraft({ ...opts, every: opts.every ?? "5m" });
+  const t0 = Date.now();
+  const outcome = await checkWatch(w, checkOpts);
+  return { watch: w, outcome, ms: Date.now() - t0 };
+}
+
+export async function addWatch(opts: AddWatchOptions, checkOpts: WatchCheckOptions = {}): Promise<{ watch: Watch; outcome: CheckOutcome }> {
+  const requested = opts.name?.trim();
+  const w = buildWatchDraft(opts);
+  const baseName = w.name;
   const stored = await mutateWatchFile((file) => {
     let name = baseName;
     if (file.watches.some((x) => x.name === name)) {
@@ -904,19 +1457,84 @@ export async function addWatch(opts: AddWatchOptions, checkOpts: WatchCheckOptio
   try {
     outcome = await checkAndApply(stored, checkOpts);
   } catch (e: any) {
-    outcome = errorOutcome(stored, Date.now(), e?.message ?? String(e));
+    outcome = errorOutcome(stored, Date.now(), e?.message ?? String(e), !!e?.authExpired);
     await applyOutcome(outcome).catch(() => {});
   }
   const updated = readWatchFile().file.watches.find((x) => x.name === stored.name) ?? stored;
   return { watch: updated, outcome };
 }
 
-export async function removeWatch(name: string): Promise<Watch> {
+export async function pauseWatch(name: string): Promise<Watch> {
   return mutateWatchFile((file) => {
+    const w = file.watches.find((x) => x.name === name);
+    if (!w) throw new Error(`no watcher named ${name}`);
+    w.enabled = false;
+    w.updatedAt = Date.now();
+    return structuredClone(w);
+  });
+}
+
+export async function resumeWatch(name: string): Promise<Watch> {
+  return mutateWatchFile((file) => {
+    const w = file.watches.find((x) => x.name === name);
+    if (!w) throw new Error(`no watcher named ${name}`);
+    w.enabled = true;
+    w.nextCheckAt = Date.now();
+    w.updatedAt = Date.now();
+    return structuredClone(w);
+  });
+}
+
+export type EditWatchPatch = Partial<Pick<AddWatchOptions,
+  "every" | "condition" | "extract" | "render" | "waitFor" | "script" | "auth" | "stateFile" |
+  "profile" | "headers" | "authCheck" | "autoReauth" | "confirmCount" | "cooldown" | "threshold" |
+  "exec" | "notify" | "notifyUrl" | "notifyFormat"
+>>;
+
+export async function editWatch(name: string, patch: EditWatchPatch): Promise<Watch> {
+  return mutateWatchFile((file) => {
+    const w = file.watches.find((x) => x.name === name);
+    if (!w) throw new Error(`no watcher named ${name}`);
+    if (patch.every !== undefined) w.everySeconds = Math.round(parseDuration(patch.every) / 1000);
+    if (patch.condition !== undefined) w.condition = parseCondition(patch.condition);
+    if (patch.extract !== undefined) w.extract = parseExtract(patch.extract, w.kind, patch.threshold);
+    else if (patch.threshold !== undefined && w.extract.mode === "visual") w.extract.threshold = patch.threshold;
+    if (patch.render !== undefined) w.render = patch.render;
+    if (patch.waitFor !== undefined) w.waitFor = patch.waitFor || undefined;
+    if (patch.script !== undefined) w.script = patch.script || undefined;
+    if (patch.auth !== undefined) {
+      if (patch.auth && !hasVaultEntry(patch.auth)) throw new Error(`no auth profile named "${patch.auth}"`);
+      w.auth = patch.auth || undefined;
+    }
+    if (patch.stateFile !== undefined) w.stateFile = patch.stateFile || undefined;
+    if (patch.profile !== undefined) w.profile = patch.profile || undefined;
+    if (patch.headers !== undefined) w.headers = Object.keys(patch.headers).length ? patch.headers : undefined;
+    if (patch.authCheck !== undefined) w.authCheck = patch.authCheck;
+    if (patch.autoReauth !== undefined) w.autoReauth = patch.autoReauth || undefined;
+    if (patch.confirmCount !== undefined) w.confirmCount = patch.confirmCount > 1 ? Math.round(patch.confirmCount) : undefined;
+    if (patch.cooldown !== undefined) w.cooldownSeconds = patch.cooldown ? Math.round(parseDuration(patch.cooldown) / 1000) : undefined;
+    if (patch.exec !== undefined) {
+      if (patch.exec) { const a = splitCommand(patch.exec); if (!a.length) throw new Error("--exec command is empty"); }
+      w.exec = patch.exec || undefined;
+    }
+    if (patch.notify !== undefined) w.notify = patch.notify;
+    if (patch.notifyUrl !== undefined) { w.notifyUrl = patch.notifyUrl || undefined; if (w.notifyUrl) w.notify = true; }
+    if (patch.notifyFormat !== undefined) w.notifyFormat = patch.notifyFormat;
+    w.updatedAt = Date.now();
+    w.nextCheckAt = Date.now();
+    return structuredClone(w);
+  });
+}
+
+export async function removeWatch(name: string): Promise<Watch> {
+  const removed = await mutateWatchFile((file) => {
     const at = file.watches.findIndex((w) => w.name === name);
     if (at < 0) throw new Error(`no watcher named ${name}`);
     return file.watches.splice(at, 1)[0];
   });
+  try { rmSync(watchLogPath(name), { force: true }); } catch { /* ignore */ }
+  try { rmSync(watchVisualPath(name), { force: true }); } catch { /* ignore */ }
+  return removed;
 }
 
 export type LogsResult = { events: { name: string; event: WatchEvent }[]; warning?: string };
@@ -961,14 +1579,33 @@ export function splitCommand(command: string): string[] {
   return out;
 }
 
-export async function runExec(command: string, cwd: string, timeoutMs = 30_000): Promise<void> {
+export async function runExec(command: string, cwd: string, timeoutMs = 30_000, outcome?: CheckOutcome): Promise<void> {
   const argv = splitCommand(command);
   if (!argv.length) throw new Error("exec command is empty");
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  let stdinJson = "";
+  if (outcome) {
+    env.MB_WATCH_NAME = outcome.name;
+    env.MB_WATCH_SOURCE = outcome.source;
+    env.MB_WATCH_KIND = outcome.kind;
+    env.MB_WATCH_CONDITION = describeCondition(outcome.condition);
+    env.MB_WATCH_PREV = truncateBytes(outcome.previous, 4096);
+    env.MB_WATCH_NEXT = truncateBytes(outcome.next, 4096);
+    env.MB_WATCH_DIFF = truncateBytes(outcome.diff, 4096);
+    env.MB_WATCH_AT = iso(outcome.at);
+    env.MB_WATCH_EVENT = outcome.authExpired ? "auth-expired" : "fired";
+    stdinJson = JSON.stringify(publicOutcome(outcome)) + "\n";
+  }
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(argv[0], argv.slice(1), { cwd, shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(argv[0], argv.slice(1), { cwd, env, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
     let stderr = "";
     child.stderr?.on("data", (d) => { if (stderr.length < 2048) stderr += String(d); });
     child.stdout?.resume();
+    if (child.stdin) {
+      child.stdin.on("error", () => {});
+      if (stdinJson) child.stdin.write(stdinJson);
+      child.stdin.end();
+    }
     const timer = setTimeout(() => { child.kill(); reject(new Error(`exec timed out after ${timeoutMs} ms`)); }, timeoutMs);
     child.once("error", (e) => { clearTimeout(timer); reject(e); });
     child.once("close", (code, signal) => {
@@ -979,35 +1616,30 @@ export async function runExec(command: string, cwd: string, timeoutMs = 30_000):
   });
 }
 
-function asciiHeader(s: string): string {
-  return s.replace(/[^\x20-\x7e]/g, "?");
-}
-
-export async function runNotify(w: Watch, outcome: CheckOutcome, url = notifyUrl()): Promise<void> {
+export async function runNotify(
+  w: Watch,
+  outcome: CheckOutcome,
+  url = w.notifyUrl ?? notifyUrl(),
+  event: "fired" | "auth-expired" = "fired",
+): Promise<void> {
   if (!url) throw new Error("notify URL is not configured (MONAD_WATCH_NOTIFY_URL)");
-  const body = `${w.name} fired (${describeCondition(w.condition)})\n${w.source}\n\n${outcome.diff}\n\nprevious: ${outcome.previous}\nnext: ${outcome.next}`;
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 10_000);
-  try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "text/plain; charset=utf-8", "Title": asciiHeader(`watch: ${w.name}`), "Tags": "eyes" },
-      body: truncateBytes(body, 3500),
-      signal: ac.signal,
-    });
-    if (!res.ok) throw new Error(`notify returned HTTP ${res.status}`);
-  } catch (e: any) {
-    if (e?.name === "AbortError") throw new Error("notify timed out");
-    throw e;
-  } finally {
-    clearTimeout(timer);
-  }
+  await dispatchNotification(url, {
+    event,
+    name: w.name,
+    source: w.source,
+    condition: describeCondition(w.condition),
+    at: iso(outcome.at),
+    diff: outcome.diff,
+    previous: outcome.previous,
+    next: outcome.next,
+    error: outcome.error,
+  }, w.notifyFormat ?? "auto");
 }
 
 export async function runHooks(w: Watch, outcome: CheckOutcome): Promise<string[]> {
   const errors: string[] = [];
   if (w.exec) {
-    try { await runExec(w.exec, w.cwd); }
+    try { await runExec(w.exec, w.cwd, 30_000, outcome); }
     catch (e: any) { errors.push(`exec: ${e?.message ?? e}`); }
   }
   if (w.notify) {
@@ -1017,17 +1649,61 @@ export async function runHooks(w: Watch, outcome: CheckOutcome): Promise<string[
   return errors;
 }
 
-// ---- scheduler and foreground loop ---------------------------------------------------------
+// ---- centralized scheduler and foreground loop ---------------------------------------------
+
+function acquireSchedulerLease(token: string, ttlMs = 15_000): boolean {
+  const lock = watchSchedulerLockFile();
+  mkdirSync(dirname(lock), { recursive: true });
+  const now = Date.now();
+  try {
+    const fd = openSync(lock, "wx", 0o600);
+    writeFileSync(fd, JSON.stringify({ pid: process.pid, token, until: now + ttlMs }));
+    closeSync(fd);
+    return true;
+  } catch (e: any) {
+    if (e?.code !== "EEXIST") return false;
+    try {
+      const cur = JSON.parse(readFileSync(lock, "utf8"));
+      if (cur?.token === token) {
+        writeFileSync(lock, JSON.stringify({ pid: process.pid, token, until: now + ttlMs }), { mode: 0o600 });
+        return true;
+      }
+      if (typeof cur?.pid === "number" && pidAlive(cur.pid) && typeof cur?.until === "number" && now < cur.until) {
+        return false; // another live daemon owns the scheduler right now
+      }
+    } catch { /* corrupt lock */ }
+    try { rmSync(lock, { force: true }); } catch { /* ignore */ }
+    try {
+      const fd = openSync(lock, "wx", 0o600);
+      writeFileSync(fd, JSON.stringify({ pid: process.pid, token, until: now + ttlMs }));
+      closeSync(fd);
+      return true;
+    } catch { return false; }
+  }
+}
+
+function releaseSchedulerLease(token: string) {
+  const lock = watchSchedulerLockFile();
+  try {
+    const cur = JSON.parse(readFileSync(lock, "utf8"));
+    if (cur?.token === token) rmSync(lock, { force: true });
+  } catch { /* ignore */ }
+}
 
 export type SchedulerOptions = {
   render?: RenderFn;
+  renderContext?: RenderContextFn;
+  compareImages?: CompareImagesFn;
+  reauth?: ReauthFn;
   onTick?: (active: boolean) => void;
+  onIdleRenderDone?: () => void;
   log?: (message: string) => void;
 };
 
-/** Start the daemon-side timer. It reads watches.json every tick, so CLI changes are live. */
+/** Start the centralized daemon-side watch timer. Only one daemon holds the scheduler lease at a time. */
 export function startWatchScheduler(opts: SchedulerOptions = {}) {
   let stopped = false, running = false;
+  const token = `sched-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const log = opts.log ?? (() => {});
   const tick = async () => {
     if (stopped || running) return;
@@ -1036,11 +1712,22 @@ export function startWatchScheduler(opts: SchedulerOptions = {}) {
       const active = hasEnabledWatches();
       opts.onTick?.(active);
       if (!active) return;
+      if (!acquireSchedulerLease(token)) return;
       const due = await claimDueWatches();
+      if (!due.length) return;
+      let usedRender = false;
       await mapLimit(due, 4, async (w) => {
-        try { await checkAndApply(w, { render: opts.render }); }
-        catch (e: any) { log(`${w.name}: ${e?.message ?? e}`); }
+        if (needsBrowserRender(w) || w.extract.mode === "network") usedRender = true;
+        try {
+          await checkAndApply(w, {
+            render: opts.render,
+            renderContext: opts.renderContext,
+            compareImages: opts.compareImages,
+            reauth: opts.reauth,
+          });
+        } catch (e: any) { log(`${w.name}: ${e?.message ?? e}`); }
       });
+      if (usedRender) opts.onIdleRenderDone?.();
     } catch (e: any) {
       log(`scheduler: ${e?.message ?? e}`);
     } finally {
@@ -1050,15 +1737,20 @@ export function startWatchScheduler(opts: SchedulerOptions = {}) {
   const timer = setInterval(() => { void tick(); }, WATCH_TICK_MS);
   timer.unref?.();
   void tick();
-  return { stop() { stopped = true; clearInterval(timer); }, tick };
+  return {
+    stop() { stopped = true; clearInterval(timer); releaseSchedulerLease(token); },
+    tick,
+  };
 }
 
 export type ForegroundOptions = {
   json?: boolean;
   render?: RenderFn;
+  renderContext?: RenderContextFn;
+  compareImages?: CompareImagesFn;
+  reauth?: ReauthFn;
   signal?: AbortSignal;
   pollMs?: number;
-  /** TTY formatters; undefined keeps the plain contract. */
   format?: (o: CheckOutcome) => string;
   formatError?: (o: CheckOutcome) => string;
   formatStatus?: (s: string) => string;
@@ -1068,8 +1760,7 @@ export type ForegroundOptions = {
 export async function runWatchForeground(opts: ForegroundOptions = {}): Promise<number> {
   const ac = new AbortController();
   const onSignal = () => ac.abort();
-  const linkSignal = () => opts.signal?.addEventListener("abort", onSignal, { once: true });
-  linkSignal();
+  opts.signal?.addEventListener("abort", onSignal, { once: true });
   if (opts.signal?.aborted) ac.abort();
   process.once("SIGINT", onSignal);
   process.once("SIGTERM", onSignal);
@@ -1109,8 +1800,14 @@ export async function runWatchForeground(opts: ForegroundOptions = {}): Promise<
       catch (e: any) { say(`watch: ${e?.message ?? e}`); }
       for (const w of due) {
         if (ac.signal.aborted) break;
-        try { show(await checkAndApply(w, { render: opts.render })); }
-        catch (e: any) { say(`watch ${w.name}: ${e?.message ?? e}`); }
+        try {
+          show(await checkAndApply(w, {
+            render: opts.render,
+            renderContext: opts.renderContext,
+            compareImages: opts.compareImages,
+            reauth: opts.reauth,
+          }));
+        } catch (e: any) { say(`watch ${w.name}: ${e?.message ?? e}`); }
       }
       if (!ac.signal.aborted) await wait(opts.pollMs ?? 1000);
     }
@@ -1140,15 +1837,18 @@ export function formatFire(o: CheckOutcome): string {
 }
 
 export function formatCheckError(o: CheckOutcome): string {
-  return `[${iso(o.at)}] ${o.name} error: ${o.error ?? "check failed"} (next check ${iso(o.nextCheckAt)})`;
+  const tag = o.authExpired ? "auth-expired" : "error";
+  return `[${iso(o.at)}] ${o.name} ${tag}: ${o.error ?? "check failed"} (next check ${iso(o.nextCheckAt)})`;
 }
 
 export function publicOutcome(o: CheckOutcome) {
   return {
-    type: o.ok ? (o.fired ? "fired" : "unchanged") : "error",
+    type: o.ok ? (o.fired ? "fired" : "unchanged") : (o.authExpired ? "auth-expired" : "error"),
     name: o.name, kind: o.kind, source: o.source, condition: describeCondition(o.condition),
     at: iso(o.at), fired: o.fired, changed: o.changed, diff: o.diff,
-    previous: o.previous, next: o.next, error: o.error ?? null, nextCheckAt: iso(o.nextCheckAt),
+    previous: o.previous, next: o.next, error: o.error ?? null,
+    authExpired: !!o.authExpired, tier: o.tier ?? null,
+    nextCheckAt: iso(o.nextCheckAt),
   };
 }
 
@@ -1157,7 +1857,12 @@ export function publicWatch(w: Watch) {
     name: w.name, kind: w.kind, source: w.source, repo: w.repo ?? null,
     extract: w.extract, condition: w.condition, everySeconds: w.everySeconds,
     every: formatDuration(w.everySeconds * 1000), render: w.render,
-    exec: !!w.exec, notify: w.notify, enabled: w.enabled,
+    waitFor: w.waitFor ?? null, auth: w.auth ?? null, stateFile: w.stateFile ?? null,
+    profile: w.profile ?? null, autoReauth: !!w.autoReauth,
+    confirmCount: w.confirmCount ?? 1, cooldownSeconds: w.cooldownSeconds ?? 0,
+    exec: !!w.exec, notify: w.notify, notifyFormat: w.notifyFormat ?? "auto", enabled: w.enabled,
+    lastTier: w.lastTier ?? null, authExpired: !!w.authExpired,
+    discoveredApiUrl: w.discoveredApiUrl ?? null,
     createdAt: iso(w.createdAt), updatedAt: iso(w.updatedAt),
     lastCheckAt: w.lastCheckAt ? iso(w.lastCheckAt) : null,
     nextCheckAt: iso(w.nextCheckAt),

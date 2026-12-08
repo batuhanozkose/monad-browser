@@ -1,4 +1,8 @@
 node_modules
 dist
+dist-platforms
+.tmp-npm-cache
+.tmp-pack-test
+*.tgz
 *.log
 bin/native/

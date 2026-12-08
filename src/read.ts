@@ -9,6 +9,7 @@ export type ReadOptions = {
   filter?: string;
   llms?: "index" | "full";
   timeoutMs?: number;
+  headers?: Record<string, string>;
 };
 
 const READ_ACCEPT = "text/markdown, text/plain;q=0.9, text/html;q=0.7, */*;q=0.1";
@@ -25,7 +26,7 @@ async function fetchText(url: string, opts: ReadOptions, accept = READ_ACCEPT): 
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 10_000);
   try {
     const res = await fetch(url, {
-      headers: { Accept: accept, "User-Agent": USER_AGENT },
+      headers: { Accept: accept, "User-Agent": USER_AGENT, ...(opts.headers ?? {}) },
       redirect: "follow",
       signal: controller.signal,
     });
