@@ -66,6 +66,8 @@ npm link               # put `mb` on your PATH
 >
 > Installs with `--ignore-scripts` work cleanly on every OS because `bin/mb` resolves optional
 > per-platform packages (`@monad-browser/<os>-<arch>`), packaged `bin/native/` binaries, or Node.
+> Linux x64 binaries target baseline x86-64, and install keeps the Node launcher when the native
+> binary cannot run on the CPU (older or virtualized hosts).
 
 A real session — open Hacker News, list the interactive elements, follow one story:
 
@@ -497,7 +499,9 @@ watcher twice.
 The timer lives in the session daemon, so it survives between CLI calls. `mb watch add` starts a
 **watch-only** daemon when no session is warm: it does not launch Chrome until a browser command
 arrives. On Windows the same daemon is reached through its named pipe; there is no cron. Use
-`mb watch run` when you want the loop in the foreground (systemd, a container, CI).
+`mb watch run` when you want the loop in the foreground (systemd, a container, CI). It takes the
+scheduler over from a background watch-only daemon, so its `--browser-idle` / `--low-memory`
+settings apply to every check; a second `watch run` waits until the first one exits.
 
 Network errors, timeouts, `429` and `5xx` are recorded and backed off as
 `every × 2^consecutiveErrors` (capped at 24h, or `Retry-After` when longer). A watcher never dies
@@ -594,7 +598,7 @@ mb --auto-connect tabs
 # Record a workflow once, replay over direct HTTP -> in-page fetch -> UI fallback
 mb flow record start
 mb open https://app.company.com/search && mb fill '#q' 'cats' && mb click '#go'
-mb flow save search --param q=cats
+mb flow save search --param q=cats   # the recorder keeps the newest 500 steps
 mb flow run search --param q=dogs --where status=open --fields id,title --limit 5
 
 # Discover and call page WebMCP tools (auto-announced in snapshots)
@@ -631,7 +635,7 @@ await browser.close();
 | `MONAD_PROFILE` | – | default Chrome profile name (`Default`, `Work`) or directory |
 | `MONAD_AUTO_CONNECT` | – | set to `1` to auto-attach to a running Chrome |
 | `MONAD_WATCH_NOTIFY_URL` | – | default webhook URL (`ntfy`, Slack, Discord, Telegram, JSON) or `os` |
-| `MONAD_WATCH_BROWSER_IDLE_MS` | `60000` | close idle Chrome in `watch run` / watch-only daemon after this many ms (`0` = immediate, `off` = keep warm) |
+| `MONAD_WATCH_BROWSER_IDLE_MS` | `60000` | close idle Chrome in `watch run` / watch-only daemon after this many ms or a duration (`90000`, `60s`, `5m`; `0` = immediate, `off` = keep warm) |
 | `MONAD_WATCH_BLOCK_RESOURCES` | `1` | auto-block images/fonts/media (+ stylesheets on `network:`) in non-visual watch renders (`0` disables) |
 | `MONAD_WATCH_HISTORY_MAX_BYTES` | `5242880` | max size per `watch-logs/*.jsonl` file before rotation (5 MB) |
 | `MONAD_WATCH_HISTORY_MAX_LINES` | `5000` | max history lines kept per watcher |
@@ -704,7 +708,9 @@ strict form preconditions, scoped snapshots & disambiguation hints, AES-256-GCM 
 `auth capture`, Chrome profile snapshots & `--auto-connect`, Watch 2.0 (3-tier HTTP/ETag → API →
 Chrome render, auth-expiry guard + `--auto-reauth`, visual diff, delta/debounce/cooldown, multi-channel
 hooks), Saved Flows, WebMCP discovery/invoke, zero-dep Live View (`mb live`), `--allowed-domains`
-containment, `mb install`, and programmatic TypeScript SDK. Next: Docker / E2B image templates and
+containment, `mb install`, and programmatic TypeScript SDK. **v0.3.3:** `--browser-idle 60s` now
+closes idle Chrome after 60 s, `watch run` owns the scheduler over a background daemon, idle ticks no
+longer rewrite `watches.json`, bounded Live View / flow memory, and baseline x86-64 Linux binaries. Next: Docker / E2B image templates and
 per-platform npm optional package publishing.
 
 ## License

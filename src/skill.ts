@@ -82,7 +82,7 @@ element is visible, stable, enabled and not covered; form commands enforce stric
 
 ## Watch 2.0 & Modular Skills
 - \`mb watch test <url> ...\` dry-runs without saving; \`mb watch add|list|check|pause|resume|edit|remove|logs|history|run\`.
-- Low-RAM VPS / systemd: \`mb watch run --browser-idle 60s --low-memory\` (auto-closes idle Chrome after 60s, blocks non-visual images/fonts/media, captures encrypted SPA Bearer headers for zero-Chrome Tier 2 checks, caps V8 heap & rotates \`watch-logs/*.jsonl\`).
+- Low-RAM VPS / systemd: \`mb watch run --browser-idle 60s --low-memory\` (auto-closes idle Chrome after 60s, takes the scheduler over from the background watch daemon, blocks non-visual images/fonts/media, captures encrypted SPA Bearer headers for zero-Chrome Tier 2 checks, caps V8 heap & rotates \`watch-logs/*.jsonl\`).
 - Global low-memory browser flag: \`mb --low-memory open <url>\` (or \`MONAD_LOW_MEMORY=1\`).
 - Pull focused guides on demand: \`mb skills get watch\`, \`mb skills get auth\`, \`mb skills get flows\`.
 
@@ -110,7 +110,7 @@ Monitor authenticated dashboards, JSON APIs, visual charts, pages, RSS feeds and
    - Tier 1 (HTTP + ETag/304, zero Chrome): \`--extract text|css:<sel>|json:<path>\`
    - Tier 2 (Dashboard internal JSON API auto-promotion — captures encrypted SPA Bearer/API headers and runs without Chrome even when \`--render\` is set, falling back to Tier 3 on 401/403): \`--extract 'network:**/api/metrics:data.revenue'\`
    - Tier 3 (Isolated Chrome BrowserContext — auto-blocks images/fonts/media in non-visual modes): \`--render --wait-for css:S|text:T|fn:JS [--script plan.js] [--extract js:EXPR|snapshot|visual:#chart --threshold 0.05]\`
-   - Low-RAM VPS / systemd: \`mb watch run --browser-idle 60s --low-memory\` (closes idle Chrome after 60s, caps V8 heap & rotates \`watch-logs/*.jsonl\`).
+   - Low-RAM VPS / systemd: \`mb watch run --browser-idle 60s --low-memory\` (closes idle Chrome after 60s, takes the scheduler over from the background watch daemon so its settings apply, caps V8 heap & rotates \`watch-logs/*.jsonl\`).
 
 4. Guard against expired sessions (no false alarms):
    Add \`--auth-check 'css:.user-badge'\` or \`--expect-url '**/dashboard*'\` and \`--auto-reauth\`.
@@ -155,7 +155,7 @@ const FLOWS_SKILL = `# monad-browser — Saved Flows & WebMCP guide
 ## Saved Flows (record once, replay 10x–100x faster)
 1. Start recording: \`mb flow record start\` (or launch with \`mb --capture-flow open <url>\`).
 2. Perform the task normally (\`open\`, \`fill\`, \`click\`, \`wait --idle\`).
-3. Inspect captured JSON API calls: \`mb flow steps\`.
+3. Inspect captured JSON API calls: \`mb flow steps\` (the recorder keeps the newest 500 steps and 100 JSON responses per step).
 4. Parameterize and save (no cookies/secrets stored):
    \`mb flow save search --param q=cats --param page=1 [--output s3r1]\`
 5. Replay with result shaping (tries Direct HTTP -> in-page \`fetch()\` -> UI replay):
