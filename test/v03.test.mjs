@@ -363,8 +363,10 @@ test("Encrypted Auth Vault + Watch 2.0 authenticated dashboard (ETag/304, API Ti
   const execDump = join(home, "exec-dump.json");
   const execScript = join(home, "on-fire.mjs");
   writeFileSync(execScript, `
-    import { readFileSync, writeFileSync } from "node:fs";
-    const stdin = readFileSync(0, "utf8").trim();
+    import { writeFileSync } from "node:fs";
+    const chunks = [];
+    for await (const c of process.stdin) chunks.push(c);
+    const stdin = Buffer.concat(chunks).toString("utf8").trim();
     writeFileSync(${JSON.stringify(execDump)}, JSON.stringify({
       name: process.env.MB_WATCH_NAME,
       prev: process.env.MB_WATCH_PREV,
@@ -452,6 +454,7 @@ test("Saved Flows (record -> save -> tiered HTTP replay with --where/--fields/--
   mb("fill", "#q", "cats");
   mb("click", "#go");
   mb("wait", "--text", "Alpha");
+  mb("wait", "--idle");
   const saved = JSON.parse(mb("flow", "save", "item-search", "--param", "q=cats", "--json"));
   assert.equal(saved.preferredTier, "http");
   mb("flow", "record", "stop");
