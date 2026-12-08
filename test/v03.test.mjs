@@ -13,6 +13,8 @@ import {
   listAuthProfiles, saveAuthCredentials, snapshotChromeProfile, startLiveView,
 } from "../dist/index.js";
 import { parseCondition as watchParseCond, shouldFire } from "../dist/watch.js";
+import { lazyRenderer } from "../dist/watch-cli.js";
+import { lowMemoryArgs } from "../dist/chrome.js";
 import { detectNotifyFormat } from "../dist/watch-notify.js";
 import { nativeBinaryPath } from "../scripts/native-name.mjs";
 
@@ -39,6 +41,9 @@ let st = {
   revenue: 1000,
   etag: '"rev-1"',
   chartColor: "#22c55e",
+  bearerToken: "spa-secret-tok-1",
+  bearerValue: 42,
+  assetHits: { img: 0, css: 0 },
   items: [
     { id: 1, title: "Alpha", status: "open", q: "cats" },
     { id: 2, title: "Beta", status: "closed", q: "cats" },
@@ -62,7 +67,9 @@ const server = http.createServer((req, res) => {
       if (req.method === "POST") {
         const patch = JSON.parse(body || "{}");
         if (patch.__clearWebhooks) st.webhooks = [];
+        if (patch.__resetAssets) st.assetHits = { img: 0, css: 0 };
         delete patch.__clearWebhooks;
+        delete patch.__resetAssets;
         Object.assign(st, patch);
       }
       res.setHeader("content-type", "application/json");
@@ -170,6 +177,33 @@ const server = http.createServer((req, res) => {
     res.end(JSON.stringify({ items: hits }));
     return;
   }
+  if (u.pathname === "/asset.png") {
+    st.assetHits.img++;
+    res.writeHead(200, { "content-type": "image/png" });
+    res.end(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64"));
+    return;
+  }
+  if (u.pathname === "/asset.css") {
+    st.assetHits.css++;
+    res.writeHead(200, { "content-type": "text/css" });
+    res.end("body { background: #fff; }");
+    return;
+  }
+  if (u.pathname === "/spa-bearer") {
+    res.setHeader("content-type", "text/html");
+    res.end('<!doctype html><title>Bearer SPA</title><link rel="stylesheet" href="/asset.css"><img src="/asset.png" width="4" height="4"><div id="out"></div><script>fetch("/api/bearer-metrics", { headers: { "Authorization": "Bearer ' + st.bearerToken + '", "X-Tenant-Id": "acme" } }).then(r=>r.json()).then(d=>{ document.getElementById("out").textContent = String(d.value); });</script>');
+    return;
+  }
+  if (u.pathname === "/api/bearer-metrics") {
+    if (req.headers.authorization !== "Bearer " + st.bearerToken || req.headers["x-tenant-id"] !== "acme") {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end('{"error":"unauthorized"}');
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ value: st.bearerValue }));
+    return;
+  }
   res.writeHead(404);
   res.end("not found");
 });
@@ -200,8 +234,8 @@ after(() => {
   try { rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore */ }
 });
 
-test("SDK exports & version 0.3.1", () => {
-  assert.equal(VERSION, "0.3.1");
+test("SDK exports & version 0.3.2", () => {
+  assert.equal(VERSION, "0.3.2");
   assert.equal(typeof Browser, "function");
   assert.equal(typeof ActionError, "function");
   assert.equal(detectNotifyFormat("https://hooks.slack.com/services/a/b/c"), "slack");
@@ -580,6 +614,101 @@ test("Native C11 thin client (36 KB) handles all v0.3 commands, TTY color UI & -
   const cleanJson = runNative(["snapshot", "--json"], { FORCE_COLOR: "1", NO_COLOR: "" });
   assert.doesNotMatch(cleanJson, /\x1b\[/);
   assert.equal(JSON.parse(cleanJson).kind, "full");
+});
+
+test("Issue #8: idle Chrome sleep, encrypted Tier 2 Bearer SPA fast-path, resource blocking, JSONL rotation & low-memory flags", { skip }, async () => {
+  // 1. Low-memory flags helper
+  const lm = lowMemoryArgs(192);
+  assert.ok(lm.includes("--js-flags=--max-old-space-size=192"));
+  assert.ok(lm.includes("--renderer-process-limit=2"));
+
+  // 2. Idle Chrome sleep in lazyRenderer (powers `mb watch run`)
+  const renderer = lazyRenderer(undefined, { browserIdleMs: 250, lowMemory: true });
+  try {
+    const html = await renderer.render(`${base}/etag-page`);
+    assert.match(html, /<span id="v">/);
+    assert.equal(renderer.isRunning(), true);
+    await new Promise((r) => setTimeout(r, 450));
+    assert.equal(renderer.isRunning(), false, "idle Chrome should close automatically after browserIdleMs");
+    // Wakes transparently on next render
+    const html2 = await renderer.render(`${base}/etag-page`);
+    assert.match(html2, /<span id="v">/);
+    assert.equal(renderer.isRunning(), true);
+  } finally {
+    await renderer.close();
+  }
+
+  // 3. Auto resource blocking in non-visual renderInContext (Image/Font/Media + Stylesheet for network:)
+  const b = new Browser({ lowMemory: true });
+  await b.start();
+  try {
+    await ctrl({ __resetAssets: true });
+    const netRes = await b.renderInContext({
+      url: `${base}/spa-bearer`,
+      extractMode: "network",
+      networkPattern: "**/api/bearer-metrics",
+    });
+    assert.equal(netRes.ok, true);
+    assert.equal(netRes.networkHeaders?.authorization ?? netRes.networkHeaders?.Authorization, "Bearer spa-secret-tok-1");
+    assert.ok((netRes.blockedResources ?? 0) >= 2, `expected blocked resources >= 2, got ${netRes.blockedResources}`);
+    const hitsAfterNet = (await ctrl()).assetHits;
+    assert.equal(hitsAfterNet.img, 0, "images must be blocked in non-visual network watch");
+    assert.equal(hitsAfterNet.css, 0, "stylesheets must be blocked in network watch");
+
+    // Visual mode keeps resources unblocked
+    await ctrl({ __resetAssets: true });
+    const visRes = await b.renderInContext({ url: `${base}/spa-bearer`, extractMode: "visual" });
+    assert.equal(visRes.ok, true);
+    assert.equal(visRes.blockedResources, 0);
+    const hitsAfterVis = (await ctrl()).assetHits;
+    assert.ok(hitsAfterVis.img >= 1 && hitsAfterVis.css >= 1, "visual watch must load images & stylesheets");
+  } finally {
+    await b.close();
+  }
+
+  // 4. Encrypted Tier 2 Bearer SPA fast-path (works EVEN with --render!) + automatic 401 refresh fallback
+  mb("watch", "add", `${base}/spa-bearer`, "--name", "spa-bearer", "--render", "--extract", "network:**/api/bearer-metrics:value", "--every", "5m");
+  // Token MUST NOT appear in plaintext in watches.json or in the encrypted cache file
+  assert.doesNotMatch(readFileSync(join(home, "watches.json"), "utf8"), /spa-secret-tok-1/);
+  const encAuthFile = join(home, "watch-cache", "spa-bearer.auth.enc.json");
+  assert.equal(existsSync(encAuthFile), true);
+  assert.doesNotMatch(readFileSync(encAuthFile, "utf8"), /spa-secret-tok-1/);
+
+  // Bump API value -> Tier 2 direct HTTP succeeds WITHOUT Chrome even though --render was set!
+  await ctrl({ bearerValue: 99 });
+  const t2 = JSON.parse(mb("watch", "check", "spa-bearer", "--json"));
+  assert.equal(t2.fired.length, 1);
+  assert.equal(t2.fired[0].tier, "api-http");
+  assert.equal(t2.fired[0].next, "99");
+
+  // Rotate Bearer token -> Tier 2 gets 401, automatically falls back to Tier 3 Chrome to capture new token!
+  await ctrl({ bearerToken: "spa-secret-tok-2", bearerValue: 150 });
+  const refreshed = JSON.parse(mb("watch", "check", "spa-bearer", "--json"));
+  assert.equal(refreshed.errors.length, 0);
+  assert.equal(refreshed.fired.length, 1);
+  assert.equal(refreshed.fired[0].tier, "render");
+  assert.equal(refreshed.fired[0].next, "150");
+
+  // Next check uses the freshly captured encrypted Bearer token over Tier 2 api-http again!
+  await ctrl({ bearerValue: 200 });
+  const t2Again = JSON.parse(mb("watch", "check", "spa-bearer", "--json"));
+  assert.equal(t2Again.fired.length, 1);
+  assert.equal(t2Again.fired[0].tier, "api-http");
+  assert.equal(t2Again.fired[0].next, "200");
+
+  // 5. Bounded / rotated watch-logs/*.jsonl
+  const rotEnv = { ...env, MONAD_WATCH_HISTORY_MAX_LINES: "5", MONAD_WATCH_HISTORY_MAX_BYTES: "4096" };
+  for (let i = 0; i < 8; i++) {
+    await ctrl({ bearerValue: 300 + i });
+    execFileSync(process.execPath, [cli, "watch", "check", "spa-bearer", "--json"], { env: rotEnv, encoding: "utf8" });
+  }
+  const logLines = readFileSync(join(home, "watch-logs", "spa-bearer.jsonl"), "utf8").trim().split("\n").filter(Boolean);
+  assert.ok(logLines.length <= 5, `expected rotated jsonl <= 5 lines, got ${logLines.length}`);
+  assert.match(logLines[logLines.length - 1], /307/);
+
+  // Removing watcher cleans up encrypted api auth file too
+  mb("watch", "remove", "spa-bearer");
+  assert.equal(existsSync(encAuthFile), false);
 });
 
 test("Profile snapshot safely copies auth files, skips Cache, and patches Preferences", () => {

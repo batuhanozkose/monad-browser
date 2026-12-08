@@ -630,6 +630,11 @@ await browser.close();
 | `MONAD_PROFILE` | – | default Chrome profile name (`Default`, `Work`) or directory |
 | `MONAD_AUTO_CONNECT` | – | set to `1` to auto-attach to a running Chrome |
 | `MONAD_WATCH_NOTIFY_URL` | – | default webhook URL (`ntfy`, Slack, Discord, Telegram, JSON) or `os` |
+| `MONAD_WATCH_BROWSER_IDLE_MS` | `60000` | close idle Chrome in `watch run` / watch-only daemon after this many ms (`0` = immediate, `off` = keep warm) |
+| `MONAD_WATCH_BLOCK_RESOURCES` | `1` | auto-block images/fonts/media (+ stylesheets on `network:`) in non-visual watch renders (`0` disables) |
+| `MONAD_WATCH_HISTORY_MAX_BYTES` | `5242880` | max size per `watch-logs/*.jsonl` file before rotation (5 MB) |
+| `MONAD_WATCH_HISTORY_MAX_LINES` | `5000` | max history lines kept per watcher |
+| `MONAD_LOW_MEMORY` | – | set to `1` (or pass `--low-memory`) to cap Chrome V8 heap (`MONAD_CHROME_MAX_OLD_SPACE_MB`, default `256`) & caches |
 | `MONAD_PRE_ACTION_QUIET_MS` | `500` | hydration grace before an action; set `0` on very chatty pages |
 | `MONAD_SNAPSHOT_CACHE_MS` | `0` | reuse a snapshot for this long while the page is unchanged (off) |
 | `MONAD_ACTION_TIMEOUT` | `5000` | default auto-wait budget per action (ms) |

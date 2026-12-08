@@ -29,6 +29,7 @@ export type Config = {
   allowedDomains?: string[];
   autoConnect?: boolean;
   profile?: string;
+  lowMemory?: boolean;
 };
 
 function readJson(path: string, explicit: boolean): Config {
@@ -78,6 +79,7 @@ function readJson(path: string, explicit: boolean): Config {
     : str(parsed.allowedDomains)?.split(",").map((s) => s.trim()).filter(Boolean);
   out.autoConnect = bool(parsed.autoConnect);
   out.profile = str(parsed.profile);
+  out.lowMemory = bool(parsed.lowMemory);
   return out;
 }
 

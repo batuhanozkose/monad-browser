@@ -43,7 +43,7 @@ export type VaultMetadata = {
   updatedAt: string;
 };
 
-type EncryptedBlob = {
+export type EncryptedBlob = {
   v: 1;
   alg: "aes-256-gcm";
   iv: string;
@@ -86,7 +86,7 @@ function getEncryptionKey(): Buffer {
   return key;
 }
 
-function encryptJson(obj: unknown): EncryptedBlob {
+export function encryptJson(obj: unknown): EncryptedBlob {
   const key = getEncryptionKey();
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", key, iv);
@@ -96,7 +96,7 @@ function encryptJson(obj: unknown): EncryptedBlob {
   return { v: 1, alg: "aes-256-gcm", iv: iv.toString("base64"), tag: tag.toString("base64"), data: enc.toString("base64") };
 }
 
-function decryptJson<T>(blob: EncryptedBlob): T {
+export function decryptJson<T>(blob: EncryptedBlob): T {
   if (!blob || blob.v !== 1 || blob.alg !== "aes-256-gcm") throw new Error("corrupt or unsupported vault entry");
   const key = getEncryptionKey();
   const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(blob.iv, "base64"));

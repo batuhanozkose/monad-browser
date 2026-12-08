@@ -156,12 +156,23 @@ export const DEFAULT_ARGS = [
   "--window-size=1280,800",
 ];
 
-export async function launchChrome(opts: { executable?: string; userDataDir?: string; headful?: boolean; extraArgs?: string[]; proxy?: string } = {}): Promise<LaunchedChrome> {
+export function lowMemoryArgs(maxOldSpaceMb = Number(process.env.MONAD_CHROME_MAX_OLD_SPACE_MB || 256)): string[] {
+  const mb = Number.isFinite(maxOldSpaceMb) && maxOldSpaceMb >= 64 ? Math.round(maxOldSpaceMb) : 256;
+  return [
+    `--js-flags=--max-old-space-size=${mb}`,
+    "--renderer-process-limit=2",
+    "--disk-cache-size=16777216",
+    "--media-cache-size=4194304",
+  ];
+}
+
+export async function launchChrome(opts: { executable?: string; userDataDir?: string; headful?: boolean; extraArgs?: string[]; proxy?: string; lowMemory?: boolean } = {}): Promise<LaunchedChrome> {
   const exe = opts.executable || findChrome();
   if (!exe) throw new Error("No Chrome/Chromium found. Set MONAD_CHROME=/path/to/chrome or use --cdp <ws-url>.");
   const ephemeral = !opts.userDataDir;
   const userDataDir = opts.userDataDir || mkdtempSync(join(tmpdir(), "monad-browser-"));
   const args = DEFAULT_ARGS.filter((a) => !(opts.headful && a.startsWith("--headless")));
+  if (opts.lowMemory || process.env.MONAD_LOW_MEMORY === "1") args.push(...lowMemoryArgs());
   const proxy = await proxyConfig(opts.proxy);
   args.push(...proxy.args);
   args.push(`--user-data-dir=${userDataDir}`, "--remote-debugging-port=0", ...(opts.extraArgs ?? []));

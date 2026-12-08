@@ -51,6 +51,7 @@ export type BrowserOptions = {
   allowedDomains?: string[]; // domain containment allowlist
   ephemeralProfileDir?: string; // temp snapshot of a Chrome profile to delete on close
   captureFlow?: boolean;
+  lowMemory?: boolean;
 };
 
 /** A searchable document: a session, plus a frameId for same-process child frames, plus its <iframe> owner chain. */
@@ -201,6 +202,8 @@ export type IsolatedRenderOptions = {
   networkPattern?: string;
   script?: string;
   authCheck?: { selector?: string; text?: string; urlPattern?: string; loginUrlPattern?: string };
+  /** Auto-block Image/Font/Media (and Stylesheet for network:) when extractMode !== "visual". Default true. */
+  blockResources?: boolean;
 };
 
 export type IsolatedRenderResult = {
@@ -214,6 +217,8 @@ export type IsolatedRenderResult = {
   networkUrl?: string;
   networkMethod?: string;
   networkBody?: string;
+  networkHeaders?: Record<string, string>;
+  blockedResources?: number;
   screenshotBase64?: string;
   freshCookies?: any[];
   freshOrigins?: SavedOriginStorage[];
@@ -313,7 +318,7 @@ export class Browser {
     } else {
       this.chrome = await launchChrome({
         executable: this.opts.executable, userDataDir: this.opts.userDataDir, headful: this.opts.headful,
-        proxy: this.opts.proxy, extraArgs: this.opts.extraArgs,
+        proxy: this.opts.proxy, extraArgs: this.opts.extraArgs, lowMemory: this.opts.lowMemory,
       });
       ws = this.chrome.wsUrl;
     }
@@ -1798,7 +1803,18 @@ export class Browser {
       let fullLoadAt = 0;
       const inflight = new Map<string, number>();
       let lastNet = Date.now();
-      let matchedNetReq: { id: string; url: string; method: string; status?: number } | undefined;
+      let blockedResources = 0;
+      let matchedNetReq: { id: string; url: string; method: string; status?: number; headers: Record<string, string> } | undefined;
+      const SKIP_CAPTURED_HEADER = /^(host|content-length|cookie|connection|user-agent|origin|referer|accept-encoding|accept-language|cache-control|pragma|upgrade-insecure-requests|dnt|priority|sec-|:.+)$/i;
+      const collectApiHeaders = (src: Record<string, unknown> | undefined, dst: Record<string, string>) => {
+        if (!src || typeof src !== "object") return;
+        for (const [k, v] of Object.entries(src)) {
+          if (typeof v !== "string" || !v) continue;
+          if (SKIP_CAPTURED_HEADER.test(k)) continue;
+          if (/^(authorization|x-|api-key|apikey|token|accept$)/i.test(k)) dst[k] = v;
+        }
+      };
+
       const waiters = new Set<() => void>();
       const wake = () => { for (const fn of [...waiters]) fn(); };
       const waitPred = (pred: () => boolean, ms: number) => {
@@ -1813,17 +1829,40 @@ export class Browser {
       };
 
       const on = (ev: string, fn: (p: any) => void) => unsubs.push(this.cdp.on(ev, (p, sid) => { if (sid === sessionId) fn(p); }));
+      const mode = opts.extractMode ?? "html";
+      const shouldBlock = opts.blockResources !== false && process.env.MONAD_WATCH_BLOCK_RESOURCES !== "0" && mode !== "visual";
+      if (shouldBlock) {
+        const patterns: { resourceType: string; requestStage: string }[] = [
+          { resourceType: "Image", requestStage: "Request" },
+          { resourceType: "Font", requestStage: "Request" },
+          { resourceType: "Media", requestStage: "Request" },
+        ];
+        if (mode === "network") patterns.push({ resourceType: "Stylesheet", requestStage: "Request" });
+        on("Fetch.requestPaused", (p) => {
+          blockedResources++;
+          void send("Fetch.failRequest", { requestId: p.requestId, errorReason: "BlockedByClient" }).catch(() => {});
+        });
+        await send("Fetch.enable", { patterns }).catch(() => {});
+      }
+
       on("Network.requestWillBeSent", (p) => {
         if (DOM_TYPES.has(p.type)) { inflight.set(p.requestId, Date.now()); lastNet = Date.now(); }
         if (opts.networkPattern && matchGlob(p.request.url, opts.networkPattern)) {
-          matchedNetReq = { id: p.requestId, url: p.request.url, method: p.request.method };
+          const captured: Record<string, string> = {};
+          collectApiHeaders(p.request.headers, captured);
+          matchedNetReq = { id: p.requestId, url: p.request.url, method: p.request.method, headers: captured };
+        }
+      });
+      on("Network.requestWillBeSentExtraInfo", (p) => {
+        if (matchedNetReq && p.requestId === matchedNetReq.id) {
+          collectApiHeaders(p.headers, matchedNetReq.headers);
         }
       });
       on("Network.responseReceived", (p) => {
         if (p.type === "Document" && mainStatus === undefined) mainStatus = p.response.status;
         if (matchedNetReq && p.requestId === matchedNetReq.id) matchedNetReq.status = p.response.status;
         if (opts.networkPattern && !matchedNetReq && matchGlob(p.response.url, opts.networkPattern)) {
-          matchedNetReq = { id: p.requestId, url: p.response.url, method: "GET", status: p.response.status };
+          matchedNetReq = { id: p.requestId, url: p.response.url, method: "GET", status: p.response.status, headers: {} };
         }
       });
       const finishNet = (p: any) => {
@@ -1956,7 +1995,6 @@ export class Browser {
         }
       }
 
-      const mode = opts.extractMode ?? "html";
       if (mode === "network") {
         if (!matchedNetReq) {
           await waitPred(() => !!matchedNetReq && !inflight.has(matchedNetReq.id), 4000);
@@ -1969,6 +2007,8 @@ export class Browser {
         return {
           ok: true, finalUrl, status: matchedNetReq.status ?? mainStatus,
           networkUrl: matchedNetReq.url, networkMethod: matchedNetReq.method, networkBody: textBody,
+          networkHeaders: Object.keys(matchedNetReq.headers).length ? matchedNetReq.headers : undefined,
+          blockedResources,
         };
       }
       if (mode === "css" && opts.selector) {
@@ -1979,15 +2019,15 @@ export class Browser {
           return els.slice(0, 200).map(e => ('value' in e && (e.tagName === 'INPUT' || e.tagName === 'TEXTAREA' || e.tagName === 'SELECT') ? e.value : (e.innerText || e.textContent || '')).replace(/\\s+/g, ' ').trim()).filter(Boolean).join('\\n');
         })()`);
         if (text === null) throw new Error("the CSS selector matched nothing on the page");
-        return { ok: true, finalUrl, status: mainStatus, value: String(text) };
+        return { ok: true, finalUrl, status: mainStatus, value: String(text), blockedResources };
       }
       if (mode === "js" && opts.selector) {
         const v = await evalIn(`(async () => (${opts.selector}))()`);
-        return { ok: true, finalUrl, status: mainStatus, value: v === undefined ? "" : typeof v === "string" ? v : JSON.stringify(v) };
+        return { ok: true, finalUrl, status: mainStatus, value: v === undefined ? "" : typeof v === "string" ? v : JSON.stringify(v), blockedResources };
       }
       if (mode === "snapshot") {
         const snap = await takeSnapshot(this.cdp, sessionId, newRefTable(), { interactive: false }, new Map());
-        return { ok: true, finalUrl, status: mainStatus, value: snap.text };
+        return { ok: true, finalUrl, status: mainStatus, value: snap.text, blockedResources };
       }
       if (mode === "visual") {
         // Flush 2 animation frames so software-rendered <canvas> / SPA paints commit before capture.
@@ -2006,15 +2046,15 @@ export class Browser {
           shotParams.clip = box;
         }
         const { data } = await send<any>("Page.captureScreenshot", shotParams);
-        return { ok: true, finalUrl, status: mainStatus, screenshotBase64: data };
+        return { ok: true, finalUrl, status: mainStatus, screenshotBase64: data, blockedResources };
       }
       if (mode === "text") {
         const html = String(await evalIn("document.documentElement ? document.documentElement.outerHTML : ''") ?? "");
         const visible = String(await evalIn("document.body ? document.body.innerText : ''") ?? "");
-        return { ok: true, finalUrl, status: mainStatus, html, value: visible };
+        return { ok: true, finalUrl, status: mainStatus, html, value: visible, blockedResources };
       }
       const html = String(await evalIn("document.documentElement ? document.documentElement.outerHTML : ''") ?? "");
-      return { ok: true, finalUrl, status: mainStatus, html };
+      return { ok: true, finalUrl, status: mainStatus, html, blockedResources };
     } finally {
       for (const off of unsubs) { try { off(); } catch { /* ignore */ } }
       if (sessionId) this.cdp.rejectSession(sessionId);

@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve as resolvePath } from "node:path";
-import { cookieHeaderForUrl, getVaultEntry, hasVaultEntry } from "./auth.js";
+import { cookieHeaderForUrl, decryptJson, encryptJson, getVaultEntry, hasVaultEntry, type EncryptedBlob } from "./auth.js";
 import type { IsolatedRenderOptions, IsolatedRenderResult, SavedOriginStorage, SavedState } from "./browser.js";
 import { diffLines, matchGlob, renderDiff } from "./diff.js";
 import { stateDir } from "./paths.js";
@@ -114,6 +114,7 @@ export type CheckOutcome = {
   lastModified?: string;
   discoveredApiUrl?: string;
   discoveredApiMethod?: string;
+  discoveredApiHeaders?: Record<string, string>;
   visualBase64?: string;
   visualDiffRatio?: number;
   suppressedBy?: "confirm" | "cooldown";
@@ -155,6 +156,26 @@ export const watchCacheDir = () => join(stateDir(), "watch-cache");
 const safeFileSlug = (name: string) => name.replace(/[^a-zA-Z0-9_.-]+/g, "_").slice(0, 80) || "watch";
 const watchLogPath = (name: string) => join(watchLogsDir(), `${safeFileSlug(name)}.jsonl`);
 const watchVisualPath = (name: string) => join(watchCacheDir(), `${safeFileSlug(name)}.png`);
+const watchApiAuthPath = (name: string) => join(watchCacheDir(), `${safeFileSlug(name)}.auth.enc.json`);
+
+function saveWatchApiHeaders(name: string, headers: Record<string, string>) {
+  if (!Object.keys(headers).length) return;
+  try {
+    mkdirSync(watchCacheDir(), { recursive: true, mode: 0o700 });
+    writeFileSync(watchApiAuthPath(name), JSON.stringify(encryptJson(headers)) + "\n", { mode: 0o600 });
+  } catch { /* non-fatal */ }
+}
+
+function loadWatchApiHeaders(name: string): Record<string, string> {
+  const p = watchApiAuthPath(name);
+  if (!existsSync(p)) return {};
+  try {
+    const parsed = decryptJson<Record<string, string>>(JSON.parse(readFileSync(p, "utf8")) as EncryptedBlob);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
 // ---- values and conditions -----------------------------------------------------------------
 
@@ -719,10 +740,38 @@ export type WatchHistoryRow = {
   error?: string;
 };
 
+const historyWrites = new Map<string, number>();
+
 function appendWatchHistory(name: string, row: WatchHistoryRow) {
   try {
     mkdirSync(watchLogsDir(), { recursive: true });
-    appendFileSync(watchLogPath(name), JSON.stringify(row) + "\n", { mode: 0o600 });
+    const p = watchLogPath(name);
+    appendFileSync(p, JSON.stringify(row) + "\n", { mode: 0o600 });
+    const maxBytes = Number(process.env.MONAD_WATCH_HISTORY_MAX_BYTES ?? 5 * 1024 * 1024);
+    const maxLines = Number(process.env.MONAD_WATCH_HISTORY_MAX_LINES ?? 5000);
+    const count = (historyWrites.get(p) ?? 0) + 1;
+    historyWrites.set(p, count);
+    const size = statSync(p).size;
+    // Fast-path O(1) stat trigger: trims on byte cap, estimated line cap (works across one-shot CLI calls too), or periodic check.
+    if (size > maxBytes || size > maxLines * 70 || count >= 100) {
+      historyWrites.set(p, 0);
+      const lines = readFileSync(p, "utf8").split("\n").filter(Boolean);
+      if (lines.length > maxLines || size > maxBytes) {
+        let kept = lines.length > maxLines ? lines.slice(lines.length - maxLines) : lines;
+        const targetBytes = Math.max(1024, Math.floor(maxBytes * 0.8));
+        let total = kept.reduce((acc, l) => acc + Buffer.byteLength(l, "utf8") + 1, 0);
+        let start = 0;
+        while (start < kept.length - 1 && total > targetBytes) {
+          total -= Buffer.byteLength(kept[start], "utf8") + 1;
+          start++;
+        }
+        if (start > 0) kept = kept.slice(start);
+        const tmp = `${p}.tmp.${process.pid}.${Date.now()}`;
+        writeFileSync(tmp, kept.join("\n") + "\n", { mode: 0o600 });
+        try { renameSync(tmp, p); }
+        catch { rmSync(p, { force: true }); renameSync(tmp, p); }
+      }
+    }
   } catch { /* non-fatal */ }
 }
 
@@ -978,6 +1027,7 @@ type FetchResult = {
   lastModified?: string;
   discoveredApiUrl?: string;
   discoveredApiMethod?: string;
+  discoveredApiHeaders?: Record<string, string>;
   visualBase64?: string;
   visualDiffRatio?: number;
 };
@@ -997,11 +1047,15 @@ async function fetchWatchDetailed(w: Watch, opts: WatchCheckOptions = {}): Promi
     return h;
   };
 
-  // Tier 2: Network API watch — try previously discovered JSON API over direct authenticated HTTP first (~50ms)!
-  if (w.kind === "page" && w.extract.mode === "network" && w.discoveredApiUrl && !w.render) {
+  // Tier 2: Network API watch — try previously discovered JSON API over direct authenticated HTTP first (~50ms, 0 MB Chrome)!
+  // Works even when --render is set (unless a custom --script must run in-browser), using encrypted captured SPA auth headers + cookies.
+  const methodOk = !w.discoveredApiMethod || w.discoveredApiMethod.toUpperCase() === "GET";
+  if (w.kind === "page" && w.extract.mode === "network" && w.discoveredApiUrl && methodOk && !w.script) {
     try {
+      const capturedHeaders = loadWatchApiHeaders(w.name);
+      const mergedHeaders = { ...capturedHeaders, ...attachCookie(w.discoveredApiUrl) };
       const res = await fetchBody(w.discoveredApiUrl, "application/json, text/plain;q=0.8, */*;q=0.5", {
-        headers: attachCookie(w.discoveredApiUrl),
+        headers: mergedHeaders,
         etag: w.etag,
         lastModified: w.lastModified,
       });
@@ -1011,7 +1065,7 @@ async function fetchWatchDetailed(w: Watch, opts: WatchCheckOptions = {}): Promi
       const val = w.extract.path ? truncateBytes(extractJson(res.body, w.extract.path), MAX_VALUE_BYTES) : normalizeValue(res.body);
       return { value: val, tier: "api-http", etag: res.etag, lastModified: res.lastModified };
     } catch {
-      // Fall through to Tier 3 isolated Chrome render to rediscover / refresh via full page!
+      // Fall through to Tier 3 isolated Chrome render to refresh Bearer tokens / rediscover via full page!
     }
   }
 
@@ -1059,6 +1113,7 @@ async function fetchWatchDetailed(w: Watch, opts: WatchCheckOptions = {}): Promi
         return {
           value: val, tier: "render",
           discoveredApiUrl: r.networkUrl, discoveredApiMethod: r.networkMethod,
+          discoveredApiHeaders: r.networkHeaders,
         };
       }
       if (w.extract.mode === "css" || w.extract.mode === "js" || w.extract.mode === "snapshot") {
@@ -1171,6 +1226,7 @@ export async function checkWatch(w: Watch, opts: WatchCheckOptions = {}): Promis
       lastModified: res.lastModified,
       discoveredApiUrl: res.discoveredApiUrl,
       discoveredApiMethod: res.discoveredApiMethod,
+      discoveredApiHeaders: res.discoveredApiHeaders,
       visualBase64: res.visualBase64,
       visualDiffRatio: res.visualDiffRatio,
       reauthenticated,
@@ -1197,6 +1253,9 @@ function addEvent(w: Watch, event: WatchEvent) {
 
 /** Persist one check result: baseline, value, ETag, discovered API, visual cache, fire counters, error/backoff and JSONL logs. */
 export async function applyOutcome(outcome: CheckOutcome): Promise<Watch | undefined> {
+  if (outcome.ok && outcome.discoveredApiHeaders && Object.keys(outcome.discoveredApiHeaders).length) {
+    saveWatchApiHeaders(outcome.name, outcome.discoveredApiHeaders);
+  }
   if (outcome.ok && outcome.visualBase64) {
     try {
       mkdirSync(watchCacheDir(), { recursive: true });
@@ -1534,6 +1593,7 @@ export async function removeWatch(name: string): Promise<Watch> {
   });
   try { rmSync(watchLogPath(name), { force: true }); } catch { /* ignore */ }
   try { rmSync(watchVisualPath(name), { force: true }); } catch { /* ignore */ }
+  try { rmSync(watchApiAuthPath(name), { force: true }); } catch { /* ignore */ }
   return removed;
 }
 

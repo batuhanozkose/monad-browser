@@ -106,7 +106,7 @@ static bool str_in(const char *s, const char *const *list) {
 }
 
 static const char *const BOOL_LAUNCH[] = {
-  "headful", "ignore-https-errors", "no-auto-dialog", "auto-connect", "capture-flow", NULL
+  "headful", "ignore-https-errors", "no-auto-dialog", "auto-connect", "capture-flow", "low-memory", NULL
 };
 
 static const char *const VALUE_LAUNCH[] = {

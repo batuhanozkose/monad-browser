@@ -106,8 +106,9 @@ Monitor authenticated dashboards, JSON APIs, visual charts, pages, RSS feeds and
 
 3. Pick the cheapest extraction tier:
    - Tier 1 (HTTP + ETag/304, zero Chrome): \`--extract text|css:<sel>|json:<path>\`
-   - Tier 2 (Dashboard internal JSON API auto-promotion): \`--extract 'network:**/api/metrics:data.revenue'\`
-   - Tier 3 (Isolated Chrome BrowserContext): \`--render --wait-for css:S|text:T|fn:JS [--script plan.js] [--extract js:EXPR|snapshot|visual:#chart --threshold 0.05]\`
+   - Tier 2 (Dashboard internal JSON API auto-promotion — captures encrypted SPA Bearer/API headers and runs without Chrome even when \`--render\` is set, falling back to Tier 3 on 401/403): \`--extract 'network:**/api/metrics:data.revenue'\`
+   - Tier 3 (Isolated Chrome BrowserContext — auto-blocks images/fonts/media in non-visual modes): \`--render --wait-for css:S|text:T|fn:JS [--script plan.js] [--extract js:EXPR|snapshot|visual:#chart --threshold 0.05]\`
+   - Low-RAM VPS / systemd: \`mb watch run --browser-idle 60s --low-memory\` (closes idle Chrome after 60s, caps V8 heap & rotates \`watch-logs/*.jsonl\`).
 
 4. Guard against expired sessions (no false alarms):
    Add \`--auth-check 'css:.user-badge'\` or \`--expect-url '**/dashboard*'\` and \`--auto-reauth\`.

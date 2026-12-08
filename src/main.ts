@@ -10,9 +10,9 @@ import { renderAction, renderDoctor, renderError, renderOutput, renderSessions }
 const LAUNCH_FLAGS = new Set([
   "cdp", "headful", "profile", "block", "chrome", "idle", "proxy", "headers", "user-agent",
   "ignore-https-errors", "init-script", "download-path", "color-scheme", "viewport", "extension",
-  "args", "no-auto-dialog", "allowed-domains", "auto-connect", "capture-flow",
+  "args", "no-auto-dialog", "allowed-domains", "auto-connect", "capture-flow", "low-memory",
 ]);
-const BOOL_LAUNCH = new Set(["headful", "ignore-https-errors", "no-auto-dialog", "auto-connect", "capture-flow"]);
+const BOOL_LAUNCH = new Set(["headful", "ignore-https-errors", "no-auto-dialog", "auto-connect", "capture-flow", "low-memory"]);
 const STDOUT_UI = uiFor(process.stdout);
 const STDERR_UI = uiFor(process.stderr);
 
@@ -52,6 +52,7 @@ function configLaunch(cfg: Config): string[] {
   if (cfg.extraArgs?.length) out.push("--args", JSON.stringify(cfg.extraArgs));
   if (cfg.profile) out.push("--profile", cfg.profile);
   if (cfg.autoConnect) out.push("--auto-connect");
+  if (cfg.lowMemory) out.push("--low-memory");
   if (cfg.allowedDomains !== undefined) out.push("--allowed-domains", cfg.allowedDomains.join(","));
   return out;
 }
@@ -128,6 +129,7 @@ async function main() {
       extraArgs: extraArgs.length ? extraArgs : undefined,
       allowedDomains,
       captureFlow: !!flags["capture-flow"],
+      lowMemory: !!flags["low-memory"],
       idleMinutes: flags.idle !== undefined ? Number(flags.idle) : undefined,
       watchOnly: !!flags["watch-only"],
     });

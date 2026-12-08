@@ -16,7 +16,7 @@ commands:
       --auth <vault-name>            use encrypted auth vault session/credentials (mb auth capture|save)
       --state <file.json>            use saved cookies + storage state file
       --profile <name|dir>           use a Chrome profile snapshot (e.g. Default)
-      --header <K:V>                 extra HTTP header (supports $ENV_VAR expansion; repeatable via --headers JSON)
+      --header <K:V>                 extra HTTP header (supports $ENV_VAR expansion; repeatable)
       --auth-check <css:S|text:T>    verify session is still logged in (prevents false alarms on login redirect)
       --expect-url <glob>            require final URL to match glob (else auth-expired)
       --auto-reauth                  auto re-login via vault credentials when auth expires
@@ -36,7 +36,8 @@ commands:
   remove <name>          delete a watcher and its logs
   logs [name]            recent fired/error/auth-expired/baseline events
   history <name>         recent extracted value timeline (trend)
-  run [--json]           foreground loop for CI/systemd (Ctrl-C to stop)
+  run [--json] [--browser-idle 60s] [--low-memory]
+                         foreground loop for CI/systemd; idle Chrome sleeps after 60s (Ctrl-C to stop)
 
 conditions:
   changed | contains "x" | not-contains "x" | matches /re/

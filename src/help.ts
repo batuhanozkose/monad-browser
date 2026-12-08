@@ -322,6 +322,8 @@ const FLAG_DESC: Record<string, string> = {
   "confirm": "require condition to hold for N consecutive checks",
   "cooldown": "minimum duration between consecutive fires",
   "notify-format": "notification format: auto, ntfy, slack, discord, telegram, json, os",
+  "browser-idle": "close idle Chrome in watch run after duration (default 60s; 0 = immediate, off = never)",
+  "low-memory": "launch Chrome with low-memory V8/cache caps (or MONAD_LOW_MEMORY=1)",
 };
 
 const CMD_FLAG_DESC: Record<string, Record<string, string>> = {

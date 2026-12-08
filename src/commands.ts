@@ -51,7 +51,7 @@ const BOOL_FLAGS = new Set([
   "annotate", "if-changed", "raw", "require-md", "outline", "abort", "landscape", "print-background",
   "mobile", "exact", "reduced-motion", "no-reduced-motion", "http-only", "secure", "clear", "new-tab",
   "fix", "help", "all", "save", "load", "render", "watch-only", "viewport-only", "force",
-  "auto-connect", "capture-flow", "no-navigate", "password-stdin", "auto-reauth", "no-hints",
+  "auto-connect", "capture-flow", "no-navigate", "password-stdin", "auto-reauth", "no-hints", "low-memory",
 ]);
 const SHORT: Record<string, string> = { i: "interactive", f: "full", s: "snapshot", d: "diff", b: "baseline" };
 
@@ -842,7 +842,7 @@ const KNOWN_FLAGS = new Set([
   // Global launch options are only read before the command; after it they stay ignored, as before.
   "session", "config", "cdp", "headful", "profile", "block", "chrome", "idle", "proxy", "headers",
   "user-agent", "ignore-https-errors", "init-script", "download-path", "color-scheme",
-  "extension", "args", "no-auto-dialog", "allowed-domains", "auto-connect", "capture-flow",
+  "extension", "args", "no-auto-dialog", "allowed-domains", "auto-connect", "capture-flow", "low-memory", "browser-idle",
 ]);
 for (const usage of [...Object.values(COMMANDS).map((c) => c.usage), ...Object.values(EXTRA_USAGE), RUN_HELP])
   for (const m of usage.matchAll(/--([a-zA-Z][\w-]*)/g)) KNOWN_FLAGS.add(m[1]);

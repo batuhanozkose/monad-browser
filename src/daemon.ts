@@ -150,9 +150,17 @@ export async function runDaemon(session: string, opts: BrowserOptions & { idleMi
       });
       bump();
     };
-    // In watch-only mode, close Chrome after 60 s of render inactivity so resident RAM stays ~20 MB!
+    const chromeIdleMs = (() => {
+      const raw = process.env.MONAD_WATCH_BROWSER_IDLE_MS;
+      if (raw === undefined || raw === "") return 60_000;
+      const s = raw.trim().toLowerCase();
+      if (s === "off" || s === "never" || s === "-1") return -1;
+      const n = Number(s);
+      return Number.isFinite(n) ? n : 60_000;
+    })();
+    // In watch-only mode, close Chrome after inactivity so resident RAM drops to ~20-65 MB!
     const scheduleChromeSleep = () => {
-      if (userUsedBrowser || !browserStarted) return;
+      if (userUsedBrowser || !browserStarted || chromeIdleMs < 0) return;
       if (chromeIdleTimer) clearTimeout(chromeIdleTimer);
       chromeIdleTimer = setTimeout(() => {
         if (userUsedBrowser || !browserStarted || closed) return;
@@ -163,7 +171,7 @@ export async function runDaemon(session: string, opts: BrowserOptions & { idleMi
           browser = new Browser(opts);
           await old.close().catch(() => {});
         });
-      }, 60_000);
+      }, chromeIdleMs);
       chromeIdleTimer.unref?.();
     };
 

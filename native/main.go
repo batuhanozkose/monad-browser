@@ -22,7 +22,7 @@ import (
 
 var boolLaunch = map[string]bool{
 	"headful": true, "ignore-https-errors": true, "no-auto-dialog": true,
-	"auto-connect": true, "capture-flow": true,
+	"auto-connect": true, "capture-flow": true, "low-memory": true,
 }
 
 var valueLaunch = map[string]bool{

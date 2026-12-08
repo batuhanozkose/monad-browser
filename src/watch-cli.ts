@@ -9,7 +9,7 @@ import { renderWatchAdd, renderWatchError, renderWatchFire, renderWatchList, ren
 import type { NotifyFormat } from "./watch-notify.js";
 import {
   addWatch, checkWatches, editWatch, formatCheckError, formatDuration, formatFire, iso,
-  pauseWatch, publicEvent, publicOutcome, publicWatch, readLogs, readWatchFile, readWatchHistory,
+  parseDuration, pauseWatch, publicEvent, publicOutcome, publicWatch, readLogs, readWatchFile, readWatchHistory,
   removeWatch, resumeWatch, runWatchForeground, testWatch, type AuthCheck, type CheckOutcome, type Watch,
 } from "./watch.js";
 
@@ -39,8 +39,19 @@ const WATCH_KNOWN_FLAGS = new Set([
   "kind", "extract", "condition", "every", "name", "render", "wait-for", "script",
   "auth", "state", "profile", "header", "headers", "auth-check", "expect-url", "login-url",
   "auto-reauth", "confirm", "cooldown", "threshold", "exec", "notify", "notify-url",
-  "notify-format", "json", "limit", "help",
+  "notify-format", "json", "limit", "help", "browser-idle", "low-memory",
 ]);
+
+function parseBrowserIdleMs(flags: Record<string, string | boolean>): number {
+  const rawFlag = str(flags, "browser-idle");
+  const raw = rawFlag ?? process.env.MONAD_WATCH_BROWSER_IDLE_MS;
+  if (raw === undefined || raw === "") return 60_000;
+  const s = raw.trim().toLowerCase();
+  if (s === "off" || s === "never" || s === "-1") return -1;
+  if (s === "0" || s === "0s" || s === "0ms") return 0;
+  if (/^\d+$/.test(s)) return rawFlag ? Number(s) * 1000 : Number(s);
+  return parseDuration(s) * 1000;
+}
 
 function parseAuthCheck(flags: Record<string, string | boolean>): AuthCheck | undefined {
   const raw = str(flags, "auth-check");
@@ -58,10 +69,38 @@ function parseAuthCheck(flags: Record<string, string | boolean>): AuthCheck | un
   return ac;
 }
 
-function lazyRenderer(profile?: string) {
+export function lazyRenderer(profile?: string, opts: { browserIdleMs?: number; lowMemory?: boolean } = {}) {
   let browser: Browser | undefined;
   let starting: Promise<void> | undefined;
+  let active = 0;
+  let idleTimer: NodeJS.Timeout | undefined;
+  const idleMs = opts.browserIdleMs ?? 60_000;
+
+  const cancelSleep = () => {
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
+  };
+
+  const close = async () => {
+    cancelSleep();
+    const b = browser;
+    browser = undefined;
+    starting = undefined;
+    await b?.close().catch(() => {});
+  };
+
+  const scheduleSleep = () => {
+    cancelSleep();
+    if (idleMs < 0 || !browser || active > 0) return;
+    if (idleMs === 0) { void close(); return; }
+    idleTimer = setTimeout(() => {
+      idleTimer = undefined;
+      if (active === 0 && browser) void close();
+    }, idleMs);
+    idleTimer.unref?.();
+  };
+
   const ensure = async () => {
+    cancelSleep();
     if (!browser) {
       const { Browser } = await import("./browser.js");
       let userDataDir: string | undefined;
@@ -73,21 +112,30 @@ function lazyRenderer(profile?: string) {
         ephemeralProfileDir = res.ephemeralDir;
         if (res.extraArgs.length) extraArgs = res.extraArgs;
       }
-      browser = new Browser({ userDataDir, ephemeralProfileDir, extraArgs });
+      browser = new Browser({ userDataDir, ephemeralProfileDir, extraArgs, lowMemory: opts.lowMemory });
       starting = browser.start();
     }
     await starting;
     return browser!;
   };
-  return {
-    async render(url: string): Promise<string> {
-      return (await ensure()).renderHtml(url);
-    },
-    async renderContext(opts: IsolatedRenderOptions): Promise<IsolatedRenderResult> {
-      return (await ensure()).renderInContext(opts);
-    },
-    async compareImages(prevB64: string, nextB64: string): Promise<number> {
+
+  const withBrowser = async <T>(fn: (b: Browser) => Promise<T>): Promise<T> => {
+    active++;
+    cancelSleep();
+    try {
       const b = await ensure();
+      return await fn(b);
+    } finally {
+      active--;
+      scheduleSleep();
+    }
+  };
+
+  return {
+    isRunning: () => !!browser,
+    render: (url: string): Promise<string> => withBrowser((b) => b.renderHtml(url)),
+    renderContext: (rOpts: IsolatedRenderOptions): Promise<IsolatedRenderResult> => withBrowser((b) => b.renderInContext(rOpts)),
+    compareImages: (prevB64: string, nextB64: string): Promise<number> => withBrowser(async (b) => {
       const ratio = await b.evaluate(`(async () => {
         const load = (src) => new Promise((res, rej) => { const img = new Image(); img.onload = () => res(img); img.onerror = rej; img.src = src; });
         const [a, cImg] = await Promise.all([load("data:image/png;base64," + ${JSON.stringify(prevB64)}), load("data:image/png;base64," + ${JSON.stringify(nextB64)})]);
@@ -107,17 +155,9 @@ function lazyRenderer(profile?: string) {
         return diff / (W * H);
       })()`).catch(() => 1);
       return typeof ratio === "number" ? ratio : 1;
-    },
-    async reauth(authName: string): Promise<void> {
-      const b = await ensure();
-      await loginWithVault(b, authName, { forceCredentials: true });
-    },
-    async close() {
-      const b = browser;
-      browser = undefined;
-      starting = undefined;
-      await b?.close();
-    },
+    }),
+    reauth: (authName: string): Promise<void> => withBrowser((b) => loginWithVault(b, authName, { forceCredentials: true }).then(() => {})),
+    close,
   };
 }
 
@@ -169,6 +209,8 @@ export async function runWatchCommand(argv: string[], opts: Opts): Promise<Watch
   for (const k of Object.keys(flags)) if (!WATCH_KNOWN_FLAGS.has(k)) throw new Error(`unknown flag: --${k}`);
   const json = !!flags.json;
   const profile = str(flags, "profile");
+  const browserIdleMs = parseBrowserIdleMs(flags);
+  const lowMemory = !!flags["low-memory"] || process.env.MONAD_LOW_MEMORY === "1";
 
   if (sub === "add" || sub === "test") {
     const source = args[0];
@@ -207,7 +249,7 @@ export async function runWatchCommand(argv: string[], opts: Opts): Promise<Watch
       notifyFormat,
       cwd: opts.cwd,
     };
-    const renderer = lazyRenderer(profile);
+    const renderer = lazyRenderer(profile, { browserIdleMs, lowMemory });
     try {
       if (sub === "test") {
         const r = await testWatch(commonOpts, renderer);
@@ -236,7 +278,7 @@ export async function runWatchCommand(argv: string[], opts: Opts): Promise<Watch
   if (sub === "check") {
     if (args.length > 1) throw new Error("usage: mb watch check [name|all] [--json]");
     const target = args[0] ?? "all";
-    const renderer = lazyRenderer(profile);
+    const renderer = lazyRenderer(profile, { browserIdleMs, lowMemory });
     try {
       const result = await checkWatches(target, renderer);
       if (json) {
@@ -322,7 +364,7 @@ export async function runWatchCommand(argv: string[], opts: Opts): Promise<Watch
 
   if (sub === "run") {
     if (args.length) throw new Error("usage: mb watch run [--json]");
-    const renderer = lazyRenderer(profile);
+    const renderer = lazyRenderer(profile, { browserIdleMs, lowMemory });
     try {
       const ui = opts.ui;
       const code = await runWatchForeground({

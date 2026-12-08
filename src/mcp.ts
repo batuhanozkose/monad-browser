@@ -27,7 +27,7 @@ const T = "Target: @N ref from a snapshot, text=Label, role=button:Name, or CSS 
 const GLOBAL_FORBIDDEN_FLAGS = new Set([
   "--session", "--config", "--cdp", "--headful", "--profile", "--chrome", "--proxy",
   "--allowed-domains", "--ignore-https-errors", "--init-script", "--extension", "--args",
-  "--auto-connect", "--no-sandbox",
+  "--auto-connect", "--no-sandbox", "--low-memory",
 ]);
 
 function assertSafeArgv(argv: string[]) {
