@@ -812,7 +812,7 @@ COMMANDS.scrollinto = COMMANDS.scrollintoview;
 COMMANDS.key = COMMANDS.press;
 
 export const EXTRA_USAGE: Record<string, string> = {
-  start: "start [--cdp URL|PORT] [--auto-connect] [--headful] [--profile NAME|DIR] [--allowed-domains CSV] [--block image,font]   start daemon explicitly",
+  start: "start [--cdp URL|PORT] [--auto-connect] [--headful] [--profile NAME|DIR] [--allowed-domains CSV] [--block image,font] [--low-memory]   start daemon explicitly",
   mcp: "mcp   run as an MCP server over stdio (same warm browser as the CLI)",
   doctor: "doctor [--fix]   diagnose Chrome, state directory, vault and config (no browser)",
   install: "install [--full] [--force] [--check]   download Chrome for Testing if no local Chrome is installed",

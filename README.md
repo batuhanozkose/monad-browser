@@ -412,6 +412,7 @@ mb --auto-connect open x.com            # auto-discover running Chrome via DevTo
 mb --profile Default open x.com         # safe read-only snapshot of your Chrome profile (skips caches)
 mb --profile ./chrome-data open x.com   # persistent custom profile directory
 mb --allowed-domains x.com,api.x.com open x.com   # strict domain containment
+mb --low-memory open x.com              # cap Chrome V8 heap (256 MB) & caches for small VPS
 mb --capture-flow open x.com            # record commands + JSON APIs for `mb flow save`
 mb --block image,font open x.com        # block resources
 mb --headers '{"Authorization":"Bearer …"}' open x.com
@@ -460,7 +461,7 @@ mb watch resume revenue
 mb watch history revenue # value timeline from watch-logs/*.jsonl
 mb watch logs            # fired/error/auth-expired/baseline events
 mb watch remove revenue
-mb watch run             # foreground loop for CI/systemd (Ctrl-C to stop)
+mb watch run --browser-idle 60s --low-memory  # foreground loop for VPS/CI/systemd (idle Chrome sleeps)
 ```
 
 A name is derived from the source and extraction when `--name` is omitted. Adding a watcher stores

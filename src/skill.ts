@@ -82,6 +82,8 @@ element is visible, stable, enabled and not covered; form commands enforce stric
 
 ## Watch 2.0 & Modular Skills
 - \`mb watch test <url> ...\` dry-runs without saving; \`mb watch add|list|check|pause|resume|edit|remove|logs|history|run\`.
+- Low-RAM VPS / systemd: \`mb watch run --browser-idle 60s --low-memory\` (auto-closes idle Chrome after 60s, blocks non-visual images/fonts/media, captures encrypted SPA Bearer headers for zero-Chrome Tier 2 checks, caps V8 heap & rotates \`watch-logs/*.jsonl\`).
+- Global low-memory browser flag: \`mb --low-memory open <url>\` (or \`MONAD_LOW_MEMORY=1\`).
 - Pull focused guides on demand: \`mb skills get watch\`, \`mb skills get auth\`, \`mb skills get flows\`.
 
 ## Windows and PowerShell
