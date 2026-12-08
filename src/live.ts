@@ -41,7 +41,12 @@ function encodeWsFrame(payload: string): Buffer {
   return Buffer.concat([head, data]);
 }
 
-function decodeWsFrames(buf: Buffer): { messages: string[]; rest: Buffer } {
+// Client messages are small mouse/keyboard JSON; anything larger is dropped with the connection.
+const MAX_WS_MESSAGE_BYTES = 64 * 1024;
+// Skip screencast frames for a client whose socket already buffers this much (slow viewer).
+const MAX_CLIENT_BACKLOG_BYTES = 4 * 1024 * 1024;
+
+function decodeWsFrames(buf: Buffer): { messages: string[]; rest: Buffer; tooLarge?: boolean } {
   const messages: string[] = [];
   let off = 0;
   while (off + 2 <= buf.length) {
@@ -53,6 +58,7 @@ function decodeWsFrames(buf: Buffer): { messages: string[]; rest: Buffer } {
     let pos = off + 2;
     if (len === 126) { if (pos + 2 > buf.length) break; len = buf.readUInt16BE(pos); pos += 2; }
     else if (len === 127) { if (pos + 8 > buf.length) break; len = Number(buf.readBigUInt64BE(pos)); pos += 8; }
+    if (len > MAX_WS_MESSAGE_BYTES) return { messages, rest: Buffer.alloc(0), tooLarge: true };
     const maskLen = masked ? 4 : 0;
     if (pos + maskLen + len > buf.length) break;
     const payload = Buffer.alloc(len);
@@ -142,9 +148,12 @@ export async function startLiveView(browser: Browser, port = 4848): Promise<Live
   let screencastActive = false;
   let offFrame: (() => void) | undefined;
 
-  const broadcast = (obj: unknown) => {
+  const broadcast = (obj: { type: string; [key: string]: unknown }) => {
     const frame = encodeWsFrame(JSON.stringify(obj));
-    for (const c of clients) { try { c.write(frame); } catch { clients.delete(c); } }
+    for (const c of clients) {
+      if (obj.type === "frame" && c.writableLength > MAX_CLIENT_BACKLOG_BYTES) continue;
+      try { c.write(frame); } catch { clients.delete(c); }
+    }
   };
 
   const ensureScreencast = async () => {
@@ -225,7 +234,8 @@ export async function startLiveView(browser: Browser, port = 4848): Promise<Live
     let buf: Buffer = Buffer.alloc(0);
     socket.on("data", (chunk: Buffer) => {
       buf = Buffer.concat([buf, chunk]);
-      const { messages, rest } = decodeWsFrames(buf);
+      const { messages, rest, tooLarge } = decodeWsFrames(buf);
+      if (tooLarge || rest.length > MAX_WS_MESSAGE_BYTES + 14) { socket.destroy(); return; }
       buf = rest;
       for (const m of messages) void handleClientMessage(m);
     });

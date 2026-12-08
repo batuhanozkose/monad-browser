@@ -126,9 +126,12 @@ export type CheckOutcome = {
 
 export const WATCH_TICK_MS = 5_000;
 export const WATCH_LEASE_MS = 5 * 60_000;
+const FOREGROUND_LEASE_MS = 60_000;
 export const MAX_VALUE_BYTES = 8 * 1024;
 export const MAX_BODY_BYTES = 2 * 1024 * 1024;
 export const MAX_EVENTS = 200;
+export const MAX_EVENT_SUMMARY_BYTES = 1024;
+const MAX_TIMER_MS = 2_147_483_647;
 export const MAX_BACKOFF_MS = 24 * 3600_000;
 export const MIN_INTERVAL_SECONDS = 1;
 export const MAX_INTERVAL_SECONDS = 30 * 24 * 3600;
@@ -447,6 +450,19 @@ export function parseDuration(raw: string): number {
   return ms;
 }
 
+/** Parse an idle timeout ("60s", "5m", "500ms", "off") into ms; bare numbers count `bareUnitMs` each, -1 disables. */
+export function parseIdleMs(raw: string | undefined, bareUnitMs = 1, fallback = 60_000): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const s = raw.trim().toLowerCase();
+  if (s === "off" || s === "never" || s === "-1") return -1;
+  if (s === "0" || s === "0s" || s === "0ms") return 0;
+  let ms: number;
+  if (/^\d+$/.test(s)) ms = Number(s) * bareUnitMs;
+  else if (/^\d+ms$/.test(s)) ms = Number(s.slice(0, -2));
+  else ms = parseDuration(s);
+  return Math.min(ms, MAX_TIMER_MS);
+}
+
 export function formatDuration(ms: number): string {
   const sec = Math.max(0, Math.round(ms / 1000));
   if (sec >= 86400 && sec % 86400 === 0) return `${sec / 86400}d`;
@@ -584,6 +600,12 @@ function backupCorrupt(path: string): string | undefined {
   try { renameSync(path, dest); return dest; } catch { return undefined; }
 }
 
+function capEvent(e: WatchEvent): WatchEvent {
+  const summary = truncateBytes(e.summary, MAX_EVENT_SUMMARY_BYTES);
+  const error = e.error === undefined ? undefined : truncateBytes(e.error, MAX_EVENT_SUMMARY_BYTES);
+  return summary === e.summary && error === e.error ? e : { ...e, summary, error };
+}
+
 function isEvent(raw: any): raw is WatchEvent {
   return !!raw && typeof raw === "object" && typeof raw.at === "number" && typeof raw.kind === "string"
     && ["fired", "error", "baseline", "hook-error", "auth-expired", "reauth"].includes(raw.kind) && typeof raw.summary === "string"
@@ -629,7 +651,7 @@ function normalizeWatch(raw: any): Watch | undefined {
   }
   const everySeconds = Number(raw.everySeconds);
   if (!Number.isFinite(everySeconds) || everySeconds < MIN_INTERVAL_SECONDS || everySeconds > MAX_INTERVAL_SECONDS) return undefined;
-  const events = Array.isArray(raw.events) ? raw.events.filter(isEvent).slice(0, MAX_EVENTS) : [];
+  const events = Array.isArray(raw.events) ? raw.events.filter(isEvent).slice(0, MAX_EVENTS).map(capEvent) : [];
   return {
     name, kind, source,
     repo: typeof raw.repo === "string" ? raw.repo : undefined,
@@ -835,18 +857,32 @@ async function withStateLock<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-/** Serialize a read-modify-write of watches.json across processes. */
-export async function mutateWatchFile<T>(fn: (file: WatchFile) => T | Promise<T>): Promise<T> {
+/** Serialize a read-modify-write of watches.json across processes. `skipWrite` avoids rewriting an unchanged file. */
+export async function mutateWatchFile<T>(fn: (file: WatchFile) => T | Promise<T>, opts: { skipWrite?: (result: T) => boolean } = {}): Promise<T> {
   return withStateLock(async () => {
     const { file } = readWatchFile();
     const result = await fn(file);
-    writeWatchFile(file);
+    if (!opts.skipWrite?.(result)) writeWatchFile(file);
     return result;
   });
 }
 
+let watchFileCache: { path: string; key: string; file: WatchFile } | undefined;
+
+/** Read-only view of watches.json that is re-parsed only when the file changes. Never mutate the result. */
+function peekWatchFile(): WatchFile {
+  const path = watchFile();
+  let key: string;
+  try { const st = statSync(path); key = `${st.ino}:${st.size}:${st.mtimeMs}`; }
+  catch { return emptyFile(); }
+  if (watchFileCache?.path === path && watchFileCache.key === key) return watchFileCache.file;
+  const { file } = readWatchFile();
+  watchFileCache = { path, key, file };
+  return file;
+}
+
 export function hasEnabledWatches(): boolean {
-  try { return readWatchFile().file.watches.some((w) => w.enabled); }
+  try { return peekWatchFile().watches.some((w) => w.enabled); }
   catch { return false; }
 }
 
@@ -1247,7 +1283,7 @@ export async function checkWatch(w: Watch, opts: WatchCheckOptions = {}): Promis
 }
 
 function addEvent(w: Watch, event: WatchEvent) {
-  w.events.unshift(event);
+  w.events.unshift(capEvent(event));
   if (w.events.length > MAX_EVENTS) w.events.length = MAX_EVENTS;
 }
 
@@ -1334,13 +1370,14 @@ export async function checkAndApply(w: Watch, opts: WatchCheckOptions = {}): Pro
   return outcome;
 }
 
+const isDue = (w: Watch, now: number) => w.enabled && !(w.checkingUntil && w.checkingUntil > now) && w.nextCheckAt <= now;
+
 export async function claimDueWatches(now = Date.now(), limit = 4): Promise<Watch[]> {
+  if (!peekWatchFile().watches.some((w) => isDue(w, now))) return [];
   return mutateWatchFile((file) => {
     const claimed: Watch[] = [];
     for (const w of file.watches) {
-      if (!w.enabled) continue;
-      if (w.checkingUntil && w.checkingUntil > now) continue;
-      if (w.nextCheckAt > now) continue;
+      if (!isDue(w, now)) continue;
       w.checkingUntil = now + WATCH_LEASE_MS;
       w.nextCheckAt = now + WATCH_LEASE_MS;
       w.updatedAt = now;
@@ -1348,7 +1385,7 @@ export async function claimDueWatches(now = Date.now(), limit = 4): Promise<Watc
       if (claimed.length >= limit) break;
     }
     return claimed;
-  });
+  }, { skipWrite: (claimed) => !claimed.length });
 }
 
 export async function claimWatches(names: string[], now = Date.now()): Promise<{ claimed: Watch[]; skipped: string[]; missing: string[] }> {
@@ -1711,38 +1748,50 @@ export async function runHooks(w: Watch, outcome: CheckOutcome): Promise<string[
 
 // ---- centralized scheduler and foreground loop ---------------------------------------------
 
-function acquireSchedulerLease(token: string, ttlMs = 15_000): boolean {
+/**
+ * Take or renew the scheduler lease. A foreground `mb watch run` takes it over from a background
+ * daemon so its --browser-idle/--low-memory settings apply; daemons never take it from a live one.
+ */
+export function acquireSchedulerLease(token: string, ttlMs = 15_000, foreground = false): boolean {
   const lock = watchSchedulerLockFile();
   mkdirSync(dirname(lock), { recursive: true });
   const now = Date.now();
+  const body = JSON.stringify({ pid: process.pid, token, until: now + ttlMs, ...(foreground ? { foreground: true } : {}) });
   try {
     const fd = openSync(lock, "wx", 0o600);
-    writeFileSync(fd, JSON.stringify({ pid: process.pid, token, until: now + ttlMs }));
+    writeFileSync(fd, body);
     closeSync(fd);
     return true;
   } catch (e: any) {
     if (e?.code !== "EEXIST") return false;
     try {
       const cur = JSON.parse(readFileSync(lock, "utf8"));
-      if (cur?.token === token) {
-        writeFileSync(lock, JSON.stringify({ pid: process.pid, token, until: now + ttlMs }), { mode: 0o600 });
+      if (cur?.token === token || (foreground && !cur?.foreground)) {
+        writeFileSync(lock, body, { mode: 0o600 });
         return true;
       }
       if (typeof cur?.pid === "number" && pidAlive(cur.pid) && typeof cur?.until === "number" && now < cur.until) {
-        return false; // another live daemon owns the scheduler right now
+        return false; // another live process owns the scheduler right now
       }
     } catch { /* corrupt lock */ }
     try { rmSync(lock, { force: true }); } catch { /* ignore */ }
     try {
       const fd = openSync(lock, "wx", 0o600);
-      writeFileSync(fd, JSON.stringify({ pid: process.pid, token, until: now + ttlMs }));
+      writeFileSync(fd, body);
       closeSync(fd);
       return true;
     } catch { return false; }
   }
 }
 
-function releaseSchedulerLease(token: string) {
+function schedulerLeaseHolder(): number | undefined {
+  try {
+    const pid = JSON.parse(readFileSync(watchSchedulerLockFile(), "utf8"))?.pid;
+    return typeof pid === "number" ? pid : undefined;
+  } catch { return undefined; }
+}
+
+export function releaseSchedulerLease(token: string) {
   const lock = watchSchedulerLockFile();
   try {
     const cur = JSON.parse(readFileSync(lock, "utf8"));
@@ -1838,6 +1887,7 @@ export async function runWatchForeground(opts: ForegroundOptions = {}): Promise<
   const stderr = (s: string) => process.stderr.write(s.endsWith("\n") ? s : s + "\n");
   const stdout = (s: string) => process.stdout.write(s.endsWith("\n") ? s : s + "\n");
   const say = (s: string) => stderr(opts.formatStatus ? opts.formatStatus(s) : s);
+  const leaseToken = `fg-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const show = (o: CheckOutcome) => {
     if (o.fired) {
       if (opts.json) stdout(JSON.stringify(publicOutcome(o)));
@@ -1853,13 +1903,22 @@ export async function runWatchForeground(opts: ForegroundOptions = {}): Promise<
     const active = file.watches.filter((w) => w.enabled).length;
     if (!active) { say("no watchers"); return 0; }
     say(`watching ${active} watcher(s) — Ctrl-C to stop`);
+    let waitingOn: number | undefined;
     while (!ac.signal.aborted) {
       if (!hasEnabledWatches()) { say("no watchers left; stopping"); break; }
+      if (!acquireSchedulerLease(leaseToken, FOREGROUND_LEASE_MS, true)) {
+        const holder = schedulerLeaseHolder();
+        if (holder !== waitingOn) { say(`another \`mb watch run\` (pid ${holder ?? "?"}) owns the watch scheduler; waiting`); waitingOn = holder; }
+        await wait(opts.pollMs ?? 1000);
+        continue;
+      }
+      waitingOn = undefined;
       let due: Watch[] = [];
       try { due = await claimDueWatches(); }
       catch (e: any) { say(`watch: ${e?.message ?? e}`); }
       for (const w of due) {
         if (ac.signal.aborted) break;
+        acquireSchedulerLease(leaseToken, FOREGROUND_LEASE_MS, true);
         try {
           show(await checkAndApply(w, {
             render: opts.render,
@@ -1873,6 +1932,7 @@ export async function runWatchForeground(opts: ForegroundOptions = {}): Promise<
     }
     return 0;
   } finally {
+    releaseSchedulerLease(leaseToken);
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
     if (process.platform === "win32") process.off("SIGBREAK", onSignal);

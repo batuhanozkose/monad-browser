@@ -89,7 +89,10 @@ function summarizeJsonShape(body: string): { keys?: string[]; isArray?: boolean 
   } catch { return null; }
 }
 
-/** Per-session flow capture buffer attached to a Browser instance. */
+const MAX_FLOW_STEPS = 500;
+const MAX_STEP_REQUESTS = 100;
+
+/** Per-session flow capture buffer attached to a Browser instance; keeps the newest MAX_FLOW_STEPS steps. */
 export class FlowRecorder {
   active = false;
   steps: CapturedStep[] = [];
@@ -103,6 +106,7 @@ export class FlowRecorder {
       if (request.status && request.status >= 400) return;
       const mime = (request.mime ?? "").toLowerCase();
       if (!mime.includes("json") && !mime.includes("graphql")) return;
+      if (this.currentStep.requests.length >= MAX_STEP_REQUESTS) return;
       const idx = this.currentStep.requests.length + 1;
       const item: CapturedRequest = {
         id: `s${this.currentStep.seq}r${idx}`,
@@ -133,6 +137,7 @@ export class FlowRecorder {
   beginStep(argv: string[], url: string): CapturedStep {
     const step: CapturedStep = { seq: ++this.seq, argv: [...argv], url, ok: true, requests: [] };
     this.steps.push(step);
+    if (this.steps.length > MAX_FLOW_STEPS) this.steps.splice(0, this.steps.length - MAX_FLOW_STEPS);
     this.currentStep = step;
     return step;
   }

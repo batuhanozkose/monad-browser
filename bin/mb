@@ -25,7 +25,8 @@ function resolveOptionalNative() {
 const native = resolveOptionalNative();
 if (native && existsSync(native)) {
   const r = spawnSync(native, process.argv.slice(2), { stdio: "inherit" });
-  if (!r.error) process.exit(r.status ?? 1);
+  // 127: the loader refused the binary (e.g. "CPU ISA level is lower than required"); SIGILL: unsupported instruction.
+  if (!r.error && r.status !== 127 && r.signal !== "SIGILL") process.exit(r.status ?? 1);
 }
 
 await import(pathToFileURL(join(root, "dist", "cli.js")).href);
