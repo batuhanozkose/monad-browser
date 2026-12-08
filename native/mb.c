@@ -5,6 +5,10 @@
  * with full TTY metadata forwarding so semantic colored UI renders identically to Node.
  * Cold start and browserless/local commands hand off cleanly to Node (`dist/cli.js`).
  */
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
+#endif
 #if defined(_WIN32)
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>

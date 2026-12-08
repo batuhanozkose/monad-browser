@@ -144,7 +144,7 @@ const server = http.createServer((req, res) => {
       'const sr = document.getElementById("host").attachShadow({ mode: "open" });' +
       'sr.innerHTML = "<label for=sinput>Shadow Email</label><input id=sinput data-testid=shadow-mail><button id=sbtn>Shadow Go</button><span id=sout></span>";' +
       'sr.getElementById("sbtn").onclick = () => { sr.getElementById("sout").textContent = "shadow:" + sr.getElementById("sinput").value; };' +
-      'document.getElementById("chooser-btn").onclick = () => { const f = document.createElement("input"); f.type="file"; f.onchange = () => { document.getElementById("chosen").textContent = f.files[0].name; }; f.click(); };' +
+      'document.getElementById("chooser-btn").onclick = () => { const f = document.createElement("input"); f.type="file"; f.style.display="none"; document.body.appendChild(f); f.onchange = () => { document.getElementById("chosen").textContent = f.files[0].name; }; f.click(); };' +
       '</script>');
     return;
   }
@@ -195,7 +195,7 @@ before(async () => {
 after(() => {
   try { mb("stop"); } catch { /* ignore */ }
   srv?.kill();
-  rmSync(home, { recursive: true, force: true });
+  try { rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore */ }
 });
 
 test("SDK exports & version 0.3.0", () => {
@@ -378,7 +378,7 @@ test("Encrypted Auth Vault + Watch 2.0 authenticated dashboard (ETag/304, API Ti
     "--extract", "network:**/api/metrics:data.revenue",
     "--condition", "delta > 10%",
     "--every", "5m",
-    "--exec", `${process.execPath} ${execScript}`,
+    "--exec", `"${process.execPath}" "${execScript}"`,
     "--notify", `${base}/webhook`,
     "--notify-format", "json",
   );

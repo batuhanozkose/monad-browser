@@ -1243,7 +1243,7 @@ export class Browser {
    * Auto-wait until the element can receive input: attached, visible, in-viewport, stable,
    * enabled, and not covered by another element at its center. Returns the point to act on.
    */
-  async actionable(target: string, opts: { timeoutMs?: number; enabled?: boolean; hitTest?: boolean } = {}): Promise<{ id: El; x: number; y: number }> {
+  async actionable(target: string, opts: { timeoutMs?: number; enabled?: boolean; hitTest?: boolean } = {}): Promise<{ id: El; x: number; y: number; mayNavigate?: boolean }> {
     const tab = this.tab();
     await this.ensureLive(tab);
     const end = Date.now() + (opts.timeoutMs ?? this.actionTimeout);
@@ -1275,11 +1275,14 @@ export class Browser {
           const st = getComputedStyle(el);
           if (st.visibility === 'hidden' || st.pointerEvents === 'none') return { s: 'not interactable (' + (st.visibility === 'hidden' ? 'hidden' : 'pointer-events:none') + ')' };
           if (run.length) return { s: 'still moving', x, y };
-          if (!hit) return { s: 'ok', x, y };
+          const tag = el.tagName;
+          const role = (el.getAttribute('role') || '').toLowerCase();
+          const mayNav = !!(el.closest?.('a[href],button,input[type="submit"],input[type="image"],[role="link"],[role="button"]') || (tag === 'INPUT' && (el.type === 'submit' || el.type === 'image')) || role === 'link' || role === 'button');
+          if (!hit) return { s: 'ok', x, y, mayNav };
           let e = el.ownerDocument.elementFromPoint(x, y);
           while (e && e.shadowRoot) { const inner = e.shadowRoot.elementFromPoint(x, y); if (!inner || inner === e) break; e = inner; }
-          if (!e || el === e || el.contains(e) || e.contains(el)) return { s: 'ok', x, y };
-          if (el.labels && [...el.labels].some(l => l === e || l.contains(e))) return { s: 'ok', x, y };
+          if (!e || el === e || el.contains(e) || e.contains(el)) return { s: 'ok', x, y, mayNav };
+          if (el.labels && [...el.labels].some(l => l === e || l.contains(e))) return { s: 'ok', x, y, mayNav };
           const d = e.closest('[role],button,a,input,dialog') || e;
           return { s: 'covered by ' + d.tagName.toLowerCase() + (d.id ? '#' + d.id : '') + (d.className && typeof d.className === 'string' ? '.' + d.className.trim().split(/\\s+/)[0] : '') + ' "' + (d.innerText || '').trim().slice(0, 40) + '"', code: 'covered' };
         }`, [opts.hitTest !== false, opts.enabled !== false, scrolled]);
@@ -1290,7 +1293,7 @@ export class Browser {
         }
         if (r?.s === "ok") {
           const org = id.owner ? await this.contentOrigin(id.owner) : { x: 0, y: 0 };
-          return { id, x: r.x + org.x, y: r.y + org.y };
+          return { id, x: r.x + org.x, y: r.y + org.y, mayNavigate: !!r.mayNav };
         }
         reason = r?.s ?? "not found";
         if (reason === "detached" && !verify) { verify = true; scrolled = false; continue; }
@@ -1311,7 +1314,7 @@ export class Browser {
   }
 
   async click(target: string, opts: { button?: "left" | "right" | "middle"; count?: number; timeoutMs?: number; newTab?: boolean; modifiers?: string[] } = {}) {
-    const { id, x, y } = await this.actionable(target, { timeoutMs: opts.timeoutMs });
+    const { id, x, y, mayNavigate } = await this.actionable(target, { timeoutMs: opts.timeoutMs });
     const button = opts.button ?? "left";
     const clickCount = opts.count ?? 1;
     const before = Date.now();
@@ -1343,7 +1346,7 @@ export class Browser {
       );
     }
     await Promise.all(events);
-    await this.settle(before);
+    await this.settle(before, !!mayNavigate);
     if (opts.newTab) {
       for (let i = 0; i < 40 && this.tabs.size <= tabsBefore; i++) await sleep(50);
     }
@@ -1366,12 +1369,14 @@ export class Browser {
    * DOMContentLoaded + pageReady; otherwise settles any DOM traffic started since the action
    * without burning a fixed 10ms polling sleep on inert clicks.
    */
-  async settle(since: number) {
+  async settle(since: number, mayNavigate = true) {
     const tab = this.tab();
     const end = Date.now() + 3000;
-    // Brief event-driven grace (2 ms) so async click handlers that trigger navigation/fetch register.
+    // Event-driven grace: wakes instantly (<1 ms) when navigation/XHR starts; links/buttons get
+    // 30 ms for busy CI VMs while non-navigating controls (checkboxes/inputs) keep 2 ms speed.
+    const graceMs = mayNavigate ? 30 : 2;
     if (tab.navAt < since && this.activeInflightCount(tab, since) === 0 && tab.lastNet < since) {
-      await this.waitTab(tab, () => tab.navAt >= since || this.activeInflightCount(tab, since) > 0 || tab.lastNet >= since, 2);
+      await this.waitTab(tab, () => tab.navAt >= since || this.activeInflightCount(tab, since) > 0 || tab.lastNet >= since, graceMs);
     }
     while (Date.now() < end) {
       if (tab.navAt >= since) {
@@ -2442,7 +2447,7 @@ export class Browser {
     const t = index === undefined ? this.current : [...this.tabs.values()][index];
     if (!t) throw new Error("no such tab");
     if (mode === "frozen") {
-      await this.cdp.send("Page.setWebLifecycleState", { state: "frozen" }, t.sessionId);
+      await this.cdp.send("Page.setWebLifecycleState", { state: "frozen" }, t.sessionId).catch(() => {});
     } else {
       await this.cdp.send("Page.setWebLifecycleState", { state: "active" }, t.sessionId).catch(() => {});
     }

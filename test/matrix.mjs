@@ -657,6 +657,15 @@ async function scenario(r) {
   });
   S("watch remove", "watch", ["watch", "remove", "matrix-watch"], { sub: "watch remove", out: /ok removed/ });
 
+  // -- v0.3 commands (auth, profiles, flow, webmcp, live, install, choose-files) -----------
+  S("auth list", "auth", ["auth", "list", "--json"], { fn: (x) => r.check(Array.isArray(JSON.parse(x.out).profiles), `bad auth list:\n${x.out}`) });
+  S("profiles list", "profiles", ["profiles", "--json"], { fn: (x) => r.check(Array.isArray(JSON.parse(x.out).profiles), `bad profiles:\n${x.out}`) });
+  S("install check", "install", ["install", "--check"], { out: /browser already available/ });
+  S("flow list", "flow", ["flow", "list", "--json"], { fn: (x) => r.check(Array.isArray(JSON.parse(x.out).flows), `bad flow list:\n${x.out}`) });
+  S("webmcp list", "webmcp", ["webmcp", "list", "--json"], { fn: (x) => r.check(Array.isArray(JSON.parse(x.out).tools), `bad webmcp list:\n${x.out}`) });
+  S("live status", "live", ["live", "status"], { out: /live stopped/ });
+  S("choose-files help", "choose-files", ["choose-files", "--help"], { out: /usage: mb choose-files/ });
+
   // -- cleanup ------------------------------------------------------------------------------
   S("stop --all", "stop", ["stop", "--all"]);
 }

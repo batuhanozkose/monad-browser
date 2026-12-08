@@ -367,6 +367,9 @@ export async function loginWithVault(
   }
   if (!hasPass) throw new Error(`password input (${passSel}) did not appear`);
 
+  const urlBeforeSubmit = (await browser.info().catch(() => ({ url: entry.url, title: "" }))).url;
+  const cookiesBefore = (await browser.cookies().catch(() => [])).length;
+
   await browser.fill(passSel, entry.password);
   const submitSel = entry.submitSelector || 'button[type="submit"], input[type="submit"]';
   if (await browser.isVisible(submitSel).catch(() => false)) {
@@ -378,9 +381,16 @@ export async function loginWithVault(
   if (entry.successSelector) {
     while (Date.now() < deadline) {
       if (await browser.isVisible(entry.successSelector).catch(() => false)) break;
-      await sleep(150);
+      await sleep(100);
     }
   } else {
+    const waitEnd = Math.min(deadline, Date.now() + 4000);
+    while (Date.now() < waitEnd) {
+      const curUrl = (await browser.info().catch(() => ({ url: urlBeforeSubmit, title: "" }))).url;
+      const curCookies = (await browser.cookies().catch(() => [])).length;
+      if (curUrl !== urlBeforeSubmit || curCookies > cookiesBefore) break;
+      await sleep(50);
+    }
     await browser.networkIdle(200, 3000).catch(() => {});
   }
 
