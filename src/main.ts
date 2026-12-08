@@ -252,6 +252,12 @@ async function main() {
     if (sub !== "login" && sub !== "save-session") {
       const { parseArgs } = await import("./commands.js");
       const { args, flags } = parseArgs(argv.slice(2));
+      const AUTH_KNOWN = new Set([
+        "json", "url", "username", "password", "password-stdin", "headers",
+        "username-selector", "password-selector", "submit-selector", "success-selector",
+        "wait-url", "wait-selector", "timeout", "help",
+      ]);
+      for (const k of Object.keys(flags)) if (!AUTH_KNOWN.has(k)) throw new Error(`unknown flag: --${k}`);
       const { captureAuthSession, deleteAuthProfile, getVaultEntry, listAuthProfiles, saveAuthCredentials, toMetadata } = await import("./auth.js");
       const json = !!flags.json;
       if (sub === "list") {

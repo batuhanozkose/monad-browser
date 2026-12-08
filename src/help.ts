@@ -14,6 +14,10 @@ const GROUPS: Group[] = [
     title: "PAGE",
     rows: [
       ["open", "navigate the current tab"],
+      ["back", "navigate back in history"],
+      ["forward", "navigate forward in history"],
+      ["reload", "reload the current tab"],
+      ["wait", "wait for time, element, idle, text, URL or JS"],
       ["snapshot", "accessibility tree with @refs"],
       ["click", "click a ref or selector"],
       ["fill", "clear and type into an input"],
@@ -26,6 +30,7 @@ const GROUPS: Group[] = [
       ["scroll", "scroll the page or an element"],
       ["scrollintoview", "scroll a target into view"],
       ["focus", "focus a target"],
+      ["highlight", "outline a target element visually"],
       ["drag", "drag a source to a target"],
       ["upload", "set files on a file input"],
       ["choose-files", "click a trigger and feed its file chooser"],
@@ -122,7 +127,12 @@ for (const a of Object.keys(ALIASES)) CANONICAL.delete(a);
 
 const EXAMPLES: Record<string, string[]> = {
   open: ["mb open example.com", "mb open example.com -s"],
-  snapshot: ["mb snapshot -i", "mb snapshot -d"],
+  back: ["mb back"],
+  forward: ["mb forward"],
+  reload: ["mb reload"],
+  wait: ["mb wait --idle", "mb wait --text 'Dashboard'", "mb wait --url '**/done*'"],
+  highlight: ["mb highlight @7"],
+  snapshot: ["mb snapshot -i", "mb snapshot -d", "mb snapshot --viewport"],
   click: ["mb click @7", "mb click @7 -s", "mb click 'text=Sign in'"],
   fill: ["mb fill @3 'Ada Lovelace'", "mb fill @3 'Ada' --submit"],
   type: ["mb type 'hello'", "mb type 'hello' --into @3"],
@@ -275,6 +285,51 @@ const FLAG_DESC: Record<string, string> = {
   "condition": "condition expression",
   "every": "check interval",
   "help": "show this help",
+  "selector": "scope to CSS selector matches",
+  "root": "scope to subtree rooted at @ref",
+  "by": "match option by value, label or index",
+  "modifiers": "comma-separated modifier keys (Shift,Control,Alt,Meta)",
+  "threshold": "pixel diff threshold (0..1) for change detection",
+  "force": "force action (e.g. re-login, close user tab, reinstall)",
+  "allow-origin": "Access-Control-Allow-Origin header for mocked route",
+  "allowed-domains": "comma-separated host containment allowlist",
+  "auto-connect": "auto-attach to a running Chrome with remote debugging",
+  "capture-flow": "record commands and JSON requests for `mb flow save`",
+  "auth": "encrypted auth vault profile name",
+  "state": "saved cookies + storage JSON file (or `hidden` on wait)",
+  "no-navigate": "stay on current page instead of navigating to login URL",
+  "username": "login username or email",
+  "password-stdin": "read password from stdin (keeps it out of shell history)",
+  "password": "login password (prefer --password-stdin)",
+  "param": "flow parameter key=value (repeatable)",
+  "output": "captured request id (e.g. s1r1) to save as flow output",
+  "from": "first recorded step sequence number to include",
+  "to": "last recorded step sequence number to include",
+  "description": "human description for the saved flow",
+  "where": "filter result items by field=value",
+  "fields": "comma-separated dot paths to keep in output",
+  "limit": "maximum number of items to return",
+  "origin": "filter saved flows by origin host",
+  "port": "local TCP port to listen on",
+  "check": "check availability without downloading",
+  "text": "wait until visible page text contains string",
+  "fn": "wait until JS expression evaluates truthy",
+  "wait-for": "wait before extracting: css:<sel>, text:<str>, fn:<js> or ms",
+  "script": "page JS file to run before extracting",
+  "auth-check": "verify session is logged in (css:<sel> or text:<str>)",
+  "expect-url": "require final URL to match glob (else auth-expired)",
+  "auto-reauth": "automatically re-login via vault credentials on auth expiry",
+  "confirm": "require condition to hold for N consecutive checks",
+  "cooldown": "minimum duration between consecutive fires",
+  "notify-format": "notification format: auto, ntfy, slack, discord, telegram, json, os",
+};
+
+const CMD_FLAG_DESC: Record<string, Record<string, string>> = {
+  screenshot: { full: "capture full scrollable page" },
+  install: { full: "download full Chrome instead of headless shell" },
+  snapshot: { viewport: "capture only elements visible in the current viewport" },
+  wait: { idle: "wait for network idle", url: "wait until URL matches glob", state: "wait until target reaches state (e.g. hidden)" },
+  auth: { url: "login URL for credentials profile" },
 };
 
 const SHORT_TO_LONG: Record<string, string> = { i: "interactive", d: "diff", s: "snapshot", f: "full", b: "baseline" };
@@ -320,17 +375,19 @@ function flagsFor(name: string): FlagRow[] {
   const syntax = first.split(/\s{3,}/)[0];
   const rows: FlagRow[] = [];
   const seen = new Set<string>();
-  for (const m of syntax.matchAll(/(--[a-z][\w-]*|-[a-zA-Z])(?:\s+([^\s\]]+))?/g)) {
+  const cmdDescs = CMD_FLAG_DESC[canonical(name)] ?? {};
+  // Match flags only at token boundaries (never `-s` inside `save-session` or `-p` inside `[json-params]`).
+  for (const m of syntax.matchAll(/(?:^|[\s[|<])(--[a-z][\w-]*|-[a-zA-Z])(?=$|[\s\]|>])(?:\s+([^\s\]|>]+))?/g)) {
     const flag = m[1];
     let value: string | undefined = m[2];
-    if (value && (value.startsWith("[") || value.startsWith("-") || value === "|")) value = undefined;
-    const key = flag.startsWith("--") ? flag.slice(2) : (SHORT_TO_LONG[flag.slice(1)] ?? flag);
+    if (value && (value.startsWith("[") || value.startsWith("-") || value.startsWith("<") || value === "|")) value = undefined;
+    const key = flag.startsWith("--") ? flag.slice(2) : (SHORT_TO_LONG[flag.slice(1)] ?? flag.slice(1));
     if (seen.has(key)) continue;
     seen.add(key);
     const short = LONG_TO_SHORT[key];
     const names = [short ? `-${short}` : undefined, `--${key}`].filter(Boolean).join(", ");
     const label = value ? `${names} ${value}` : names;
-    const desc = FLAG_DESC[key] ?? FLAG_DESC[flag] ?? "see the usage line above";
+    const desc = cmdDescs[key] ?? FLAG_DESC[key] ?? FLAG_DESC[flag] ?? "see the usage line above";
     rows.push({ label, desc });
   }
   return rows;

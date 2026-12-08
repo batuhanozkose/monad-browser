@@ -1,16 +1,17 @@
-// `mb install-skill`: drop a SKILL.md so coding agents (Claude Code, Codex, OpenCode, Memoh…) know how to drive the CLI.
+// `mb install-skill` & `mb skills`: version-matched agent skills (core + focused references
+// for watch, auth and flows so coding agents only pull the detail they need).
 import { mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
 export const SKILL_MD = `---
 name: monad-browser
-description: Drive a real headless Chrome from the shell with \`mb\` (monad-browser) — open pages, read compact accessibility snapshots with @refs, click/fill/press, and run whole multi-step plans in one call. Use for any web browsing, form filling, scraping, testing a web app, or logging into a site.
+description: Drive a real headless Chrome from the shell with \`mb\` (monad-browser) — open pages, read compact accessibility snapshots with @refs, click/fill/press, authenticate with an encrypted vault, monitor dashboards with Watch 2.0, replay Saved Flows, and run whole multi-step plans in one call.
 ---
 
 # monad-browser (\`mb\`)
 
-A warm daemon keeps Chrome open between calls, so each command is ~40 ms.
+A warm daemon keeps Chrome open between calls; a 36 KB C11 native thin client makes warm calls ~2–5 ms.
 
 ## Output
 - Captured/pipe output is plain text; a TTY adds semantic color (refs, URLs, numbers, ok/error/warn).
@@ -20,91 +21,166 @@ A warm daemon keeps Chrome open between calls, so each command is ~40 ms.
 - Windows legacy consoles default to ASCII UI glyphs; \`MB_ASCII=1\` forces ASCII, \`MB_UNICODE=1\` forces Unicode.
 
 ## Core loop
-1. \`mb open <url> -s\` — navigate and print the snapshot.
-2. Read refs like \`[Sign in]@12\` or \`button "Submit" @6\`.
+1. \`mb open <url> -s\` — navigate and print the snapshot (add \`--viewport\` on huge pages for ~7 ms / 45× fewer tokens).
+2. Read refs like \`[Sign in]@12\` or \`button "Submit" @6\`. Duplicate/unnamed controls carry \`(testid=...)\` / \`(#id)\` hints.
 3. Act: \`mb click @12 -s\`, \`mb fill @3 "text" -s\`, \`mb press Enter -s\`.
    With \`-s\` an action prints only what changed on the page (a diff), not the whole page again.
 
 ## Read and query before snapshotting
-- \`mb read <url>\` fetches markdown / \`llms.txt\` without launching Chrome; \`mb read\` reads the active tab.
-  For URLs, add \`--outline\`, \`--filter <text>\`, or \`--require-md\`.
+- \`mb read <url> [--auth NAME]\` fetches markdown / \`llms.txt\` without launching Chrome; \`mb read\` reads the active tab.
+  For URLs, add \`--outline\`, \`--filter <text>\`, \`--llms index|full\`, or \`--require-md\`.
 - \`mb get text|value|count|box|styles <target>\` reads one value instead of a whole snapshot;
   \`mb get attr <target> <name>\` reads one attribute.
 - \`mb is visible|enabled|checked <target>\` answers a state question.
 - \`mb find label "Email" fill "a@b.com"\`, \`mb find role button click --name Submit\`,
   \`mb find placeholder "Search" fill "x"\`, \`mb find first ".item" click\`.
-- \`mb check @5\` / \`mb uncheck @5\`.
+- \`mb check @5\` / \`mb uncheck @5\` / \`mb select @4 "Pro" --by label\`.
 
 ## Prefer one call for multi-step work
 \`\`\`bash
 mb run '
-  await goto("github.com/login");
-  await fill("role=textbox:Username or email address", "me");
-  await fill("role=textbox:Password", "secret");
-  await click("role=button:Sign in");
-  await waitForText("Dashboard");
-  return await snapshot({ diff: true });
+  await authLogin("github");
+  await goto("https://github.com/notifications");
+  await waitForText("Inbox");
+  return await snapshot({ viewportOnly: true });
 '
 \`\`\`
-API inside \`run\`: goto click fill type paste press select hover scroll text js fetch snapshot receipt exists get is find
-check uncheck focus scrollIntoView upload chooseFiles pdf read drag download cookies storage networkRequests
-tabKeep authLogin webmcpList webmcpInvoke flowRun wait(ms|target) waitForText waitForUrl waitForFn waitForIdle
-screenshot back reload cdp tabs url title log sleep.
+API inside \`run\`: goto click dblclick fill type paste press select hover scroll text js fetch snapshot receipt
+exists get is find check uncheck focus scrollIntoView upload chooseFiles pdf read drag download cookies storage
+networkRequests tabKeep authLogin webmcpList webmcpInvoke flowRun wait(ms|target) waitForText waitForUrl
+waitForFn waitForIdle screenshot back reload cdp tabs url title log sleep.
 Only log()/return output comes back.
 
 ## Targets & Scoped Snapshots
 \`@N\` (from the latest snapshot; refs stay stable, self-heal safely within the same document, and show disambiguation hints when unnamed or duplicated), \`text=Label\`,
 \`text~=Substring\`, \`role=button:Name\`, \`label=Email\`, \`placeholder=Search\`, \`alt=Logo\`,
 \`title=Tooltip\`, \`testid=submit\`, \`nth=0:.item\`, or CSS (pierces open Shadow DOM). Actions auto-wait until the
-element is visible, stable, enabled and not covered; form commands check preconditions with structured error codes.
+element is visible, stable, enabled and not covered; form commands enforce strict preconditions (\`not_editable\`, \`read_only\`, \`disabled\`, \`not_checkable\`, \`ambiguous\`, \`not_multiple\`, \`malformed_value\`).
 
 ## Auth Vault, Profiles, Flows, WebMCP & Live View
-- Encrypted Auth Vault: \`mb auth capture <name> <url>\` (human-in-the-loop SSO/2FA/CAPTCHA capture),
+- Encrypted Auth Vault (passwords never enter LLM context): \`mb auth capture <name> <url>\` (human-in-the-loop SSO/2FA/CAPTCHA),
   \`echo "$PASS" | mb auth save <name> --url <url> --username <user> --password-stdin\`,
   \`mb auth login <name>\`, \`mb auth save-session <name>\`, \`mb auth list|show|delete\`.
-- Chrome profile reuse: \`mb profiles\` then \`mb --profile Default open <url>\` (safe temp snapshot, skips caches).
+- Chrome profile reuse: \`mb profiles\` then \`mb --profile Default open <url>\` (safe read-only snapshot, skips caches).
 - Attach to running Chrome: \`mb --auto-connect open <url>\` (user tabs are protected unless \`--force\`).
 - Domain containment: \`mb --allowed-domains example.com,api.example.com open ...\`.
-- Saved Flows (tiered HTTP -> page fetch -> UI replay): \`mb flow record start\`, \`mb flow save <name> --param k=v\`, \`mb flow run <name> --param k=v --where ... --fields ... --limit N\`.
-- WebMCP tools: \`mb webmcp list\`, \`mb webmcp invoke <tool> '{...}'\`.
+- Saved Flows (HTTP -> page fetch -> UI replay): \`mb flow record start\`, \`mb flow save <name> --param k=v\`, \`mb flow run <name> --param k=v --where ... --fields ... --limit N\`.
+- WebMCP tools: \`mb webmcp list\`, \`mb webmcp invoke <tool> '{...}'\` (auto-announced in snapshots).
 - Live viewer / remote handoff: \`mb live start --port 4848\`, \`mb live stop\`.
 - Scoped snapshots: \`mb snapshot --viewport\`, \`mb snapshot --selector <css>\`, \`mb snapshot --root @N\`.
 
 ## Other commands
 - \`mb snapshot -i\` interactive only; \`-d\` only changes; \`--full\` resets baseline; \`--viewport\` visible screen only; \`--json\` compact patch.
 - \`mb diff snapshot\` compares with the last snapshot; \`mb diff url <a> <b>\` compares two pages.
-- \`mb screenshot out.png [--full] [--annotate] [--if-changed] [--threshold 0.02]\`; \`mb pdf out.pdf\`.
-- \`mb text [target]\` readable text; \`mb read <url> [--auth NAME]\`; \`mb eval '<js>'\`; \`mb wait --url|--fn|--text|--state hidden\`.
+- \`mb screenshot out.png [--full] [--on @ref] [--annotate] [--if-changed] [--threshold 0.02]\` (\`--full --annotate\` works too); \`mb pdf out.pdf\`.
+- \`mb text [target]\` readable text; \`mb eval '<js>'\`; \`mb wait --idle|--url|--fn|--text|--state hidden\`.
 - \`mb upload @3 file.pdf\`, \`mb choose-files 'button.up' file.pdf\`, \`mb download @4 ./dl\`, \`mb drag @1 @2\`, \`mb keyboard paste 'txt'\`.
 - \`mb tab keep live|throttled|frozen [index]\`; \`mb cookies\`, \`mb storage local\`, \`mb network requests\`, \`mb network route '**/api' --body '{}' --allow-origin '*'\`.
 - \`mb set viewport 390 844\`, \`mb set device "iPhone 15"\`, \`mb set media dark\`, \`mb set offline on\`.
 - \`mb dialog status|accept|dismiss\` after launching with \`--no-auto-dialog\`.
 - \`mb install\` downloads Chrome for Testing if no local browser is found.
 
-## Watch 2.0 (Authenticated Dashboards, APIs, Visual Diff, Feeds & Releases)
-- \`mb watch add <url|owner/repo> --extract text|css:<sel>|json:<path>|network:<glob>[:<path>]|js:<expr>|snapshot|visual[:<sel>] --condition <expr> --every 5m [--auth <vault>] [--render] [--wait-for css:S|text:T|fn:JS] [--auth-check css:S] [--auto-reauth] [--confirm N] [--cooldown 30m]\`
-- \`mb watch test <url> ...\` dry-runs without saving; \`mb watch pause|resume|edit|remove <name>\`; \`mb watch history <name>\`.
-- Conditions: \`changed\`, \`contains "x"\`, \`not-contains "x"\`, \`matches /re/\`, \`> 10\`, \`< 5\`, \`== 0\`, \`increased\`, \`decreased\`, \`delta > 10%\`, \`present\`, \`missing\`.
-- Tiered execution: HTTP + ETag/304 -> authenticated API HTTP -> isolated Chrome BrowserContext render (zero tab/cookie leaks).
-- Auth-expiry guard detects 401/403 or login redirects without false alarms; auto-reauthenticates with \`--auto-reauth\`.
-- \`--exec '<cmd>'\` gets \`MB_WATCH_NAME/SOURCE/PREV/NEXT/DIFF/AT\` env vars + JSON on stdin; \`--notify [url|os]\` supports ntfy, Slack, Discord, Telegram, JSON & native OS notifications.
+## Watch 2.0 & Modular Skills
+- \`mb watch test <url> ...\` dry-runs without saving; \`mb watch add|list|check|pause|resume|edit|remove|logs|history|run\`.
+- Pull focused guides on demand: \`mb skills get watch\`, \`mb skills get auth\`, \`mb skills get flows\`.
 
 ## Windows and PowerShell
-\`mb\` runs on Node there (the Go thin client is Linux/macOS only). PowerShell parses arguments
-before \`mb\` sees them: a bare \`@12\` is splatting and is dropped, so write
-\`mb click '@12' -s\` or, easier, \`mb click 12 -s\` — a plain number is the same ref. Quote CSS
-selectors and values PowerShell would rewrite: \`mb click '#email'\`, \`mb get count '*'\`,
-\`mb click 'text=Sign in'\`, \`mb eval 'return location.href'\`. \`cmd.exe\` passes \`@12\`
-through unchanged. Prefer \`mb run --file plan.js\` over inline scripts. In \`cmd.exe\` quote
-values containing \`&\` or \`|\`, write JSON with escaped quotes (see the README), and use single
-quotes inside \`run\` scripts or \`run --file\`. Unknown \`--flags\` are rejected.
+Prebuilt C11 native thin clients ship for Linux, macOS and Windows (\`mb-windows-amd64.exe\`), with automatic Node fallback.
+PowerShell parses arguments before \`mb\` sees them: a bare \`@12\` is splatting and is dropped, so write
+\`mb click '@12' -s\` or \`mb click 12 -s\` — a plain number is the same ref. Quote CSS selectors and values
+PowerShell would rewrite: \`mb click '#email'\`, \`mb get count '*'\`, \`mb click 'text=Sign in'\`, \`mb eval 'return location.href'\`.
+\`cmd.exe\` passes \`@12\` through unchanged. Prefer \`mb run --file plan.js\` over inline scripts. Unknown \`--flags\` are rejected.
+`;
+
+const WATCH_SKILL = `# monad-browser — Watch 2.0 guide
+
+Monitor authenticated dashboards, JSON APIs, visual charts, pages, RSS feeds and GitHub releases:
+
+1. Capture auth once (if behind login/SSO/2FA):
+   \`mb auth capture my-dash https://dashboard.example.com\`
+   Or save credentials for automatic re-login:
+   \`echo "$PASS" | mb auth save my-dash --url https://dashboard.example.com/login --username me --password-stdin\`
+
+2. Dry-run before saving:
+   \`mb watch test https://dashboard.example.com/metrics --auth my-dash --render --wait-for 'css:#kpi' --extract 'css:#kpi'\`
+
+3. Pick the cheapest extraction tier:
+   - Tier 1 (HTTP + ETag/304, zero Chrome): \`--extract text|css:<sel>|json:<path>\`
+   - Tier 2 (Dashboard internal JSON API auto-promotion): \`--extract 'network:**/api/metrics:data.revenue'\`
+   - Tier 3 (Isolated Chrome BrowserContext): \`--render --wait-for css:S|text:T|fn:JS [--script plan.js] [--extract js:EXPR|snapshot|visual:#chart --threshold 0.05]\`
+
+4. Guard against expired sessions (no false alarms):
+   Add \`--auth-check 'css:.user-badge'\` or \`--expect-url '**/dashboard*'\` and \`--auto-reauth\`.
+
+5. Conditions & anti-flapping:
+   \`changed\`, \`contains "x"\`, \`not-contains "x"\`, \`matches /re/\`, \`> 10\`, \`< 5\`, \`== 0\`,
+   \`increased\`, \`decreased\`, \`delta > 10%\`, \`delta < -50\`, \`present\`, \`missing\`.
+   Add \`--confirm 2\` (consecutive checks) and \`--cooldown 30m\`.
+
+6. Hooks & management:
+   - \`--exec './alert.sh'\` receives \`MB_WATCH_NAME/SOURCE/PREV/NEXT/DIFF/AT\` env vars + JSON on stdin.
+   - \`--notify <url|os> --notify-format auto|ntfy|slack|discord|telegram|json|os\`.
+   - Manage: \`mb watch list|check|pause|resume|edit|history|logs|remove|run\`.
+`;
+
+const AUTH_SKILL = `# monad-browser — Auth Vault & Chrome Profiles guide
+
+Never put passwords in agent prompts or shell history.
+
+1. Human-in-the-loop SSO / 2FA / Passkey / CAPTCHA capture:
+   \`mb auth capture <name> <url> [--wait-url '**/dashboard*'] [--wait-selector '.avatar']\`
+   Saves all origins' cookies + localStorage + sessionStorage encrypted (AES-256-GCM) in \`~/.monad-browser/vault/\`.
+
+2. Encrypted credentials (for unattended login & Watch \`--auto-reauth\`):
+   \`echo "$PASS" | mb auth save <name> --url <login-url> --username <user> --password-stdin\`
+
+3. Reuse in sessions, \`run\`, \`read\` and \`watch\`:
+   - CLI: \`mb auth login <name> [--no-navigate] [--force]\`, \`mb auth save-session <name>\`
+   - \`run\`: \`await authLogin("<name>")\`
+   - \`read\`: \`mb read <url> --auth <name>\`
+   - \`watch\`: \`mb watch add <url> --auth <name> --auto-reauth ...\`
+   - Inspect metadata safely (no secrets): \`mb auth list\`, \`mb auth show <name>\`, \`mb auth delete <name>\`.
+
+4. Reuse your existing desktop Chrome logins without locking Chrome:
+   - \`mb profiles\` lists Chrome, Canary, Brave, Edge, Arc and Vivaldi profiles.
+   - \`mb --profile Default open <url>\` creates a fast temp auth-only snapshot (skips Cache).
+   - \`mb --auto-connect open <url>\` attaches to a running Chrome via DevToolsActivePort (user tabs protected).
+`;
+
+const FLOWS_SKILL = `# monad-browser — Saved Flows & WebMCP guide
+
+## Saved Flows (record once, replay 10x–100x faster)
+1. Start recording: \`mb flow record start\` (or launch with \`mb --capture-flow open <url>\`).
+2. Perform the task normally (\`open\`, \`fill\`, \`click\`, \`wait --idle\`).
+3. Inspect captured JSON API calls: \`mb flow steps\`.
+4. Parameterize and save (no cookies/secrets stored):
+   \`mb flow save search --param q=cats --param page=1 [--output s3r1]\`
+5. Replay with result shaping (tries Direct HTTP -> in-page \`fetch()\` -> UI replay):
+   \`mb flow run search --param q=dogs --where status=open --fields id,title --limit 5 [--auth vaultName]\`
+6. Manage: \`mb flow list [--origin host]\`, \`mb flow show <name>\`, \`mb flow delete <name>\`.
+
+## WebMCP
+- Snapshots automatically announce \`webmcp: tools available\` when a page exposes \`navigator.modelContext\`.
+- Inspect & invoke directly without UI clicks: \`mb webmcp list\`, \`mb webmcp invoke <tool> '{"key":"val"}'\`.
 `;
 
 /** Skills shipped with the CLI, so an agent's instructions always match the installed version. */
 export const SKILLS: Record<string, { description: string; body: string }> = {
   core: {
-    description: "Drive monad-browser: snapshots, refs, actions, diff, run, read, state.",
+    description: "Drive monad-browser: snapshots, refs, actions, diff, run, read, auth vault, watch 2.0, flows, webmcp, live.",
     body: SKILL_MD,
+  },
+  watch: {
+    description: "Watch 2.0: authenticated dashboards, 3-tier HTTP/API/render, visual diff, auto-reauth and webhooks.",
+    body: WATCH_SKILL,
+  },
+  auth: {
+    description: "Encrypted Auth Vault (AES-256-GCM), human-in-the-loop capture, Chrome profile snapshots and --auto-connect.",
+    body: AUTH_SKILL,
+  },
+  flows: {
+    description: "Saved Flows (record once, replay over HTTP/page/UI) and WebMCP tool discovery/invocation.",
+    body: FLOWS_SKILL,
   },
 };
 

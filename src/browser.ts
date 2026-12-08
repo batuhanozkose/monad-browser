@@ -2395,22 +2395,41 @@ export class Browser {
 
   // ---- screenshots ------------------------------------------------------
 
-  async annotatedScreenshot(opts: { target?: string; format?: "png" | "jpeg"; quality?: number } = {}) {
+  async annotatedScreenshot(opts: { fullPage?: boolean; target?: string; format?: "png" | "jpeg"; quality?: number } = {}) {
     const tab = this.tab();
+    await this.ensureLive(tab);
+    // If no snapshot has been taken on this page yet, collect refs automatically so --annotate always draws badges.
+    if (tab.refs.byRef.size === 0) {
+      await takeSnapshot(this.cdp, tab.sessionId, tab.refs, { interactive: true, viewportSize: tab.viewport, docEpoch: tab.docEpoch }, tab.oopifs);
+    }
+    const scroll = opts.fullPage
+      ? await this.evaluate("({ x: window.scrollX || 0, y: window.scrollY || 0 })").catch(() => ({ x: 0, y: 0 }))
+      : { x: 0, y: 0 };
+    const sx = Number(scroll?.x) || 0;
+    const sy = Number(scroll?.y) || 0;
     const items: { ref: number; role: string; name: string; x: number; y: number }[] = [];
     for (const [ref, entry] of tab.refs.byRef) {
       const b = await this.quadBox(entry.el);
-      if (b) items.push({ ref, role: entry.role, name: entry.name, x: Math.max(2, b.x), y: Math.max(14, b.y) });
+      if (b) {
+        const px = Math.max(2, b.x + (opts.fullPage ? sx : 0));
+        const py = Math.max(14, b.y + (opts.fullPage ? sy : 0));
+        items.push({ ref, role: entry.role, name: entry.name, x: px, y: py });
+      }
     }
-    const capped = items.slice(0, 100);
+    const cap = opts.fullPage ? 200 : 100;
+    const capped = items.slice(0, cap);
+    const pos = opts.fullPage ? "absolute" : "fixed";
     const html = capped.map((i) =>
-      `<span style="position:fixed;left:${i.x}px;top:${i.y}px;transform:translate(0,-100%);` +
+      `<span style="position:${pos};left:${i.x}px;top:${i.y}px;transform:translate(0,-100%);` +
       `background:#ff0;color:#000;border:1px solid #000;border-radius:2px;font:11px/1.2 monospace;padding:1px 3px;z-index:2147483647">${i.ref}</span>`).join("");
+    const wrapCss = opts.fullPage
+      ? "position:absolute;left:0;top:0;width:0;height:0;overflow:visible;pointer-events:none;z-index:2147483647"
+      : "position:fixed;inset:0;pointer-events:none;z-index:2147483647";
     await this.evaluate(`(() => {
       document.getElementById('__monad_annot')?.remove();
       const d = document.createElement('div');
       d.id = '__monad_annot';
-      d.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647';
+      d.style.cssText = ${JSON.stringify(wrapCss)};
       d.innerHTML = ${JSON.stringify(html)};
       document.documentElement.appendChild(d);
       return true;

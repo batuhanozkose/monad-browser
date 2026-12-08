@@ -184,9 +184,10 @@ export async function runScript(browser: Browser, code: string, cwd: string, tim
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export const RUN_HELP = `run '<js>' | run --file plan.js | run -   (stdin)
-  async JS with: goto click fill type press select hover scroll text js snapshot exists get is find
-  check uncheck focus scrollIntoView upload pdf read drag download cookies storage networkRequests
-  wait(ms|target) waitForText waitForUrl waitForFn waitForIdle screenshot back reload cdp tabs url title log sleep
-  targets: @N, text=Label, text~=Substring, role=button:Name, label=..., placeholder=..., nth=N:css, or CSS.
+  async JS with: goto click dblclick fill type paste press select hover scroll text js fetch snapshot receipt
+  exists get is find check uncheck focus scrollIntoView upload chooseFiles pdf read drag download cookies storage
+  networkRequests tabKeep authLogin webmcpList webmcpInvoke flowRun wait(ms|target) waitForText waitForUrl
+  waitForFn waitForIdle screenshot back reload cdp tabs url title log sleep
+  targets: @N, text=Label, text~=Substring, role=button:Name, label=..., placeholder=..., nth=N:css, or CSS (pierces Shadow DOM).
   Actions auto-wait for actionability. only log()/return output comes back — e.g.
   mb run 'await goto("example.com"); await click("text=More information..."); return await title()'`;

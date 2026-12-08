@@ -1,24 +1,28 @@
 // MCP server over stdio (newline-delimited JSON-RPC 2.0). Tools forward to the same warm session daemon
 // the CLI uses, so an agent can mix MCP calls and shell `mb` calls on one browser.
+// Local/browserless commands (watch, auth list/show/delete, profiles, doctor, skills, flow list/show/delete)
+// execute directly in-process so MCP agents can use every v0.3 capability seamlessly.
 import { createInterface } from "node:readline";
-import { readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { call } from "./client.js";
+import { call, request, startDaemon } from "./client.js";
 import { RUN_HELP } from "./run.js";
 import { VERSION } from "./version.js";
 
 type Tool = {
   name: string;
   description: string;
-  inputSchema: Record<string, unknown>;
+  inputSchema: { type: "object"; properties: Record<string, unknown>; required: string[]; additionalProperties: false };
   argv: (a: any) => string[];
   image?: boolean;
 };
 
 const str = (description: string) => ({ type: "string", description });
-const obj = (properties: Record<string, unknown>, required: string[] = []) => ({ type: "object", properties, required, additionalProperties: false });
-const T = "Target: @N ref from a snapshot, text=Label, role=button:Name, or CSS.";
+const obj = (properties: Record<string, unknown>, required: string[] = []) => ({
+  type: "object" as const, properties, required, additionalProperties: false as const,
+});
+const T = "Target: @N ref from a snapshot, text=Label, role=button:Name, or CSS (pierces open Shadow DOM).";
 
 const GLOBAL_FORBIDDEN_FLAGS = new Set([
   "--session", "--config", "--cdp", "--headful", "--profile", "--chrome", "--proxy",
@@ -37,11 +41,24 @@ function assertSafeArgv(argv: string[]) {
   }
 }
 
+function validateArgs(tool: Tool, args: Record<string, unknown>) {
+  const allowed = new Set(Object.keys(tool.inputSchema.properties));
+  for (const k of Object.keys(args)) {
+    if (k.startsWith("__")) continue;
+    if (!allowed.has(k)) throw new Error(`unexpected argument "${k}" for ${tool.name}`);
+  }
+  for (const req of tool.inputSchema.required) {
+    if (args[req] === undefined) throw new Error(`missing required argument "${req}" for ${tool.name}`);
+  }
+}
+
+const isRef = (s: unknown) => typeof s === "string" && /^@?e?\d+$/.test(s.trim());
+
 export const TOOLS: Tool[] = [
   {
     name: "browser_run",
-    description: `Run a multi-step browser plan in one call (async JS). Only log()/return output comes back.\n${RUN_HELP.split("\n").slice(1, 4).join("\n")}`,
-    inputSchema: obj({ code: str("async JS, e.g. await goto('x.com'); await click('text=Login'); return await snapshot()") }, ["code"]),
+    description: `Run a multi-step browser plan in one call (async JS). Only log()/return output comes back.\n${RUN_HELP.split("\n").slice(1, 5).join("\n")}`,
+    inputSchema: obj({ code: str("async JS, e.g. await goto('x.com'); await authLogin('gh'); return await snapshot({ viewportOnly: true })") }, ["code"]),
     argv: (a) => ["run", "--", a.code],
   },
   {
@@ -52,35 +69,51 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "browser_snapshot",
-    description: "Accessibility snapshot with @N refs. Supports interactive, diff, full, json, viewport, and selector scoping.",
+    description: "Accessibility snapshot with @N refs. Supports interactive, diff, full, json, viewport-only (~7ms), and selector/root scoping.",
     inputSchema: obj({
       interactive: { type: "boolean", description: "only interactive elements" },
       diff: { type: "boolean" },
       full: { type: "boolean" },
       json: { type: "boolean" },
       viewport: { type: "boolean", description: "visible viewport only" },
-      selector: str("optional CSS selector or @ref to scope snapshot"),
+      selector: str("CSS selector (or @ref) to scope snapshot"),
+      root: str("optional @ref root to scope snapshot"),
     }),
-    argv: (a) => [
-      "snapshot",
-      ...(a.interactive ? ["-i"] : []),
-      ...(a.diff ? ["-d"] : []),
-      ...(a.full ? ["--full"] : []),
-      ...(a.json ? ["--json"] : []),
-      ...(a.viewport ? ["--viewport"] : []),
-      ...(a.selector ? ["--selector", a.selector] : []),
-    ],
+    argv: (a) => {
+      const rootRef = a.root || (isRef(a.selector) ? a.selector : undefined);
+      const cssSel = a.selector && !isRef(a.selector) ? a.selector : undefined;
+      return [
+        "snapshot",
+        ...(a.interactive ? ["-i"] : []),
+        ...(a.diff ? ["-d"] : []),
+        ...(a.full ? ["--full"] : []),
+        ...(a.json ? ["--json"] : []),
+        ...(a.viewport ? ["--viewport"] : []),
+        ...(cssSel ? ["--selector", cssSel] : []),
+        ...(rootRef ? ["--root", rootRef] : []),
+      ];
+    },
   },
   {
     name: "browser_read",
-    description: "Read a URL as markdown/text without launching Chrome, or the active tab's readable text. Prefers markdown/llms.txt and strips navigation from HTML.",
+    description: "Read a URL as markdown/text without launching Chrome (supports --auth vault & llms.txt), or the active tab's readable text.",
     inputSchema: obj({
       url: str("optional URL; omit to read the active tab"),
+      auth: str("optional encrypted auth vault profile name for URL reads"),
+      llms: { type: "string", enum: ["index", "full"], description: "read nearest llms.txt or llms-full.txt" },
       outline: { type: "boolean", description: "headings only" },
       filter: str("keep sections containing this text"),
       raw: { type: "boolean", description: "return the response body unchanged" },
     }),
-    argv: (a) => ["read", ...(a.outline ? ["--outline"] : []), ...(a.filter ? ["--filter", a.filter] : []), ...(a.raw ? ["--raw"] : []), ...(a.url ? ["--", a.url] : [])],
+    argv: (a) => [
+      "read",
+      ...(a.auth ? ["--auth", a.auth] : []),
+      ...(a.llms ? ["--llms", a.llms] : []),
+      ...(a.outline ? ["--outline"] : []),
+      ...(a.filter ? ["--filter", a.filter] : []),
+      ...(a.raw ? ["--raw"] : []),
+      ...(a.url ? ["--", a.url] : []),
+    ],
   },
   {
     name: "browser_get",
@@ -113,26 +146,41 @@ export const TOOLS: Tool[] = [
   {
     name: "browser_click",
     description: `Click (auto-waits until actionable) and return what changed. ${T}`,
-    inputSchema: obj({ target: str("element"), double: { type: "boolean" } }, ["target"]),
-    argv: (a) => ["click", ...(a.double ? ["--count", "2"] : []), "-s", "--", a.target],
+    inputSchema: obj({
+      target: str("element"),
+      double: { type: "boolean" },
+      button: { type: "string", enum: ["left", "right", "middle"] },
+      modifiers: { type: "array", items: { type: "string" }, description: "modifier keys e.g. ['Shift','Control']" },
+    }, ["target"]),
+    argv: (a) => [
+      "click",
+      ...(a.double ? ["--count", "2"] : []),
+      ...(a.button ? ["--button", a.button] : []),
+      ...(Array.isArray(a.modifiers) && a.modifiers.length ? ["--modifiers", a.modifiers.join(",")] : []),
+      "-s", "--", a.target,
+    ],
   },
   {
     name: "browser_fill",
-    description: `Clear and fill a field; submit=true presses Enter. Returns what changed. ${T}`,
+    description: `Clear and fill a field (supports date/time/color/range & strict preconditions); submit=true presses Enter. ${T}`,
     inputSchema: obj({ target: str("field"), text: str("value"), submit: { type: "boolean" } }, ["target", "text"]),
     argv: (a) => ["fill", ...(a.submit ? ["--submit"] : []), "-s", "--", a.target, a.text],
   },
   {
     name: "browser_press",
-    description: "Press a key or chord (Enter, Tab, Escape, Control+a) and return what changed.",
+    description: "Press a key or chord (Enter, Tab, Escape, Control+a, Shift+1) and return what changed.",
     inputSchema: obj({ key: str("key") }, ["key"]),
     argv: (a) => ["press", "-s", "--", a.key],
   },
   {
     name: "browser_select",
     description: `Choose option(s) in a <select>. ${T}`,
-    inputSchema: obj({ target: str("select"), values: { type: "array", items: { type: "string" } } }, ["target", "values"]),
-    argv: (a) => ["select", "--", a.target, ...a.values],
+    inputSchema: obj({
+      target: str("select"),
+      values: { type: "array", items: { type: "string" } },
+      by: { type: "string", enum: ["value", "label", "index"] },
+    }, ["target", "values"]),
+    argv: (a) => ["select", ...(a.by ? ["--by", a.by] : []), "--", a.target, ...a.values],
   },
   {
     name: "browser_text",
@@ -142,18 +190,111 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "browser_screenshot",
-    description: "Screenshot of the viewport (or full page) as an image.",
-    inputSchema: obj({ full: { type: "boolean" } }),
-    argv: (a) => ["screenshot", "--jpeg", ...(a.full ? ["--full"] : []), "--", a.__path],
+    description: "Screenshot of the viewport, full page, or element as an image; annotate=true draws @ref badges (works with full=true too).",
+    inputSchema: obj({
+      full: { type: "boolean" },
+      target: str("optional @ref or CSS selector to capture"),
+      annotate: { type: "boolean", description: "overlay @ref badges and return legend" },
+      ifChanged: { type: "boolean", description: "skip capture if unchanged" },
+      threshold: { type: "number", description: "pixel diff threshold 0..1 when ifChanged=true" },
+    }),
+    argv: (a) => [
+      "screenshot", "--jpeg",
+      ...(a.full ? ["--full"] : []),
+      ...(a.target ? ["--on", a.target] : []),
+      ...(a.annotate ? ["--annotate"] : []),
+      ...(a.ifChanged ? ["--if-changed"] : []),
+      ...(a.threshold !== undefined ? ["--threshold", String(a.threshold)] : []),
+      "--", a.__path,
+    ],
     image: true,
   },
   {
     name: "browser_command",
-    description: "Any monad-browser CLI command as argv, e.g. [\"tabs\"], [\"back\"], [\"cookies\"], [\"network\",\"requests\"], [\"flow\",\"list\"], [\"webmcp\",\"list\"], [\"diff\",\"snapshot\"].",
+    description: "Any monad-browser CLI command as argv: tabs, back, cookies, network, auth (login/list/show), watch (add/test/list/check/pause/resume/edit/history/remove), flow (record/save/run/list), webmcp (list/invoke), live (start/stop), profiles, doctor, skills, choose-files, diff.",
     inputSchema: obj({ argv: { type: "array", items: { type: "string" } } }, ["argv"]),
     argv: (a) => { assertSafeArgv(a.argv); return a.argv; },
   },
 ];
+
+/** Handle CLI-local / browserless commands in-process so MCP agents can manage watch, auth, profiles, skills, flows & doctor. */
+async function tryRunLocalMcp(argv: string[], session: string, launch: string[]): Promise<{ ok: boolean; out?: string; error?: string } | null> {
+  const cmd = argv[0];
+  try {
+    if (cmd === "watch") {
+      if (argv[1] === "run") return { ok: false, error: "watch run is a foreground loop; use watch add/check/list/logs/history in MCP" };
+      const { runWatchCommand } = await import("./watch-cli.js");
+      const r = await runWatchCommand(argv.slice(1), { cwd: process.cwd() });
+      if (r.startDaemon) {
+        try { await request(session, ["status"], 2000); }
+        catch { await startDaemon(session, [...launch, "--watch-only"]).catch(() => {}); }
+      }
+      return { ok: (r.exitCode ?? 0) === 0, out: r.out ?? "ok", ...(r.exitCode ? { error: r.out || "watch command failed" } : {}) };
+    }
+    if (cmd === "profiles") {
+      const { discoverChromeProfiles } = await import("./profiles.js");
+      const list = discoverChromeProfiles();
+      const out = argv.includes("--json")
+        ? JSON.stringify({ profiles: list })
+        : (list.length ? list.map((p) => `${p.browser}\t${p.displayName}\t(${p.dirName})\t${p.profilePath}`).join("\n") : "no Chrome/Chromium profiles found");
+      return { ok: true, out };
+    }
+    if (cmd === "doctor") {
+      const { doctor } = await import("./doctor.js");
+      return { ok: true, out: doctor(argv.includes("--fix")) };
+    }
+    if (cmd === "skills") {
+      const { listSkills, getSkill, skillPath } = await import("./skill.js");
+      const sub = argv[1] ?? "list";
+      if (sub === "list") return { ok: true, out: listSkills() };
+      if (sub === "get") return { ok: true, out: getSkill(argv[2] ?? "core") };
+      if (sub === "path") return { ok: true, out: skillPath(argv[2] ?? "core") };
+      return { ok: false, error: "usage: skills list | skills get <name> | skills path [name]" };
+    }
+    if (cmd === "auth") {
+      const sub = argv[1];
+      if (sub === "login" || sub === "save-session") return null; // daemon handles these
+      if (sub === "capture") return { ok: false, error: "auth capture is interactive (human login); run `mb auth capture <name> <url>` in the user's terminal" };
+      if (sub === "save") return { ok: false, error: "do not pass passwords through MCP; ask the user to run `mb auth save` or `mb auth capture` in their terminal" };
+      const { deleteAuthProfile, getVaultEntry, listAuthProfiles, toMetadata } = await import("./auth.js");
+      const json = argv.includes("--json");
+      if (sub === "list") {
+        const list = listAuthProfiles();
+        const out = json
+          ? JSON.stringify({ profiles: list })
+          : (list.length ? list.map((m) => `${m.name}\t${m.kind}\t${m.url}${m.username ? `\tuser=${m.username}` : ""}${m.hasState ? `\tcookies=${m.cookieCount}` : ""}`).join("\n") : "no auth profiles");
+        return { ok: true, out };
+      }
+      if (sub === "show" && argv[2]) {
+        const meta = toMetadata(getVaultEntry(argv[2]));
+        return { ok: true, out: json ? JSON.stringify(meta) : `${meta.name} (${meta.kind})\n  url: ${meta.url}\n  origin: ${meta.origin}${meta.username ? `\n  username: ${meta.username}` : ""}\n  password: ${meta.hasPassword ? "(encrypted)" : "none"}\n  session: ${meta.hasState ? `${meta.cookieCount} cookies, ${meta.originCount} origin(s)` : "none"}\n  updated: ${meta.updatedAt}` };
+      }
+      if ((sub === "delete" || sub === "remove") && argv[2]) {
+        return { ok: true, out: `ok deleted auth profile ${deleteAuthProfile(argv[2])}` };
+      }
+      return { ok: false, error: "usage: auth login|save-session|list|show|delete ..." };
+    }
+    if (cmd === "flow" && ["list", "show", "delete", "remove"].includes(argv[1] ?? "")) {
+      const { deleteFlow, listFlows, loadFlow } = await import("./flow.js");
+      const sub = argv[1];
+      const json = argv.includes("--json");
+      if (sub === "list") {
+        const list = listFlows();
+        return { ok: true, out: json ? JSON.stringify({ flows: list }) : (list.length ? list.map((f) => `${f.name}\ttier=${f.preferredTier}\t${f.verified ? "verified" : "unverified"}\t${f.origin}`).join("\n") : "no saved flows") };
+      }
+      if (sub === "show" && argv[2]) return { ok: true, out: JSON.stringify(loadFlow(argv[2]), null, 2) };
+      if ((sub === "delete" || sub === "remove") && argv[2]) return { ok: true, out: `ok deleted flow ${deleteFlow(argv[2])}` };
+    }
+    if (cmd === "install") {
+      const { installBrowser } = await import("./install.js");
+      const r = await installBrowser({ checkOnly: argv.includes("--check"), force: argv.includes("--force"), full: argv.includes("--full") });
+      return { ok: true, out: r.installed ? `ok installed Chrome for Testing ${r.version ?? ""} -> ${r.path}` : `ok browser already available: ${r.path}` };
+    }
+    return null;
+  } catch (e: any) {
+    return { ok: false, error: e?.message ?? String(e) };
+  }
+}
 
 export async function runMcp(session: string, launch: string[]) {
   const send = (msg: unknown) => process.stdout.write(JSON.stringify(msg) + "\n");
@@ -177,7 +318,7 @@ export async function runMcp(session: string, launch: string[]) {
           protocolVersion: params?.protocolVersion ?? "2025-06-18",
           capabilities: { tools: {} },
           serverInfo: { name: "monad-browser", version: VERSION },
-          instructions: "Headless browser. Prefer browser_run for multi-step work and browser_read for docs/articles. Actions return only what changed on the page; browser_get/browser_find avoid full snapshots.",
+          instructions: "Headless Chrome via raw CDP. Prefer browser_run for multi-step plans, browser_read for URLs/docs, and viewport=true on browser_snapshot for large pages. Actions return only diffs. Use browser_command for auth login/list, watch 2.0, saved flows, webmcp, profiles and live view.",
         });
       case "notifications/initialized":
       case "notifications/cancelled":
@@ -190,14 +331,21 @@ export async function runMcp(session: string, launch: string[]) {
         const tool = TOOLS.find((t) => t.name === params?.name);
         if (!tool) return fail(-32602, `unknown tool: ${params?.name}`);
         const args = { ...(params.arguments ?? {}) };
-        if (tool.image) args.__path = join(tmpdir(), `monad-shot-${process.pid}-${Date.now()}.jpg`);
         try {
-          const res = await call(session, tool.argv(args), launch, tool.name === "browser_run" ? 600_000 : 120_000);
+          validateArgs(tool, args);
+          if (tool.image) args.__path = join(tmpdir(), `monad-shot-${process.pid}-${Date.now()}.jpg`);
+          const argv = tool.argv(args);
+          const localRes = tool.name === "browser_command" ? await tryRunLocalMcp(argv, session, launch) : null;
+          const res = localRes ?? await call(session, argv, launch, tool.name === "browser_run" ? 600_000 : 120_000);
           if (!res.ok) return reply({ content: [{ type: "text", text: res.error ?? "error" }], isError: true });
           if (tool.image) {
+            if (!existsSync(args.__path)) return reply({ content: [{ type: "text", text: res.out || "unchanged" }] });
             const data = readFileSync(args.__path).toString("base64");
             rmSync(args.__path, { force: true });
-            return reply({ content: [{ type: "image", data, mimeType: "image/jpeg" }] });
+            const content: any[] = [{ type: "image", data, mimeType: "image/jpeg" }];
+            const legendLines = (res.out ?? "").split("\n").slice(1).join("\n").trim();
+            if (legendLines) content.push({ type: "text", text: legendLines });
+            return reply({ content });
           }
           return reply({ content: [{ type: "text", text: res.out ?? "ok" }] });
         } catch (e: any) {

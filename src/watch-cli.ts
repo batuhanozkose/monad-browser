@@ -23,16 +23,24 @@ function str(flags: Record<string, string | boolean>, key: string): string | und
   return String(v);
 }
 
-function parseHeaders(flags: Record<string, string | boolean>): Record<string, string> | undefined {
+function parseHeaders(flags: Record<string, string | boolean>, multi?: Record<string, string[]>): Record<string, string> | undefined {
   const out: Record<string, string> = {};
   if (typeof flags.headers === "string") Object.assign(out, JSON.parse(flags.headers));
-  if (typeof flags.header === "string") {
-    const idx = flags.header.indexOf(":");
+  const list = multi?.header?.length ? multi.header : (typeof flags.header === "string" ? [flags.header] : []);
+  for (const raw of list) {
+    const idx = raw.indexOf(":");
     if (idx <= 0) throw new Error('--header must be "Key: Value"');
-    out[flags.header.slice(0, idx).trim()] = flags.header.slice(idx + 1).trim();
+    out[raw.slice(0, idx).trim()] = raw.slice(idx + 1).trim();
   }
   return Object.keys(out).length ? out : undefined;
 }
+
+const WATCH_KNOWN_FLAGS = new Set([
+  "kind", "extract", "condition", "every", "name", "render", "wait-for", "script",
+  "auth", "state", "profile", "header", "headers", "auth-check", "expect-url", "login-url",
+  "auto-reauth", "confirm", "cooldown", "threshold", "exec", "notify", "notify-url",
+  "notify-format", "json", "limit", "help",
+]);
 
 function parseAuthCheck(flags: Record<string, string | boolean>): AuthCheck | undefined {
   const raw = str(flags, "auth-check");
@@ -157,7 +165,8 @@ export async function runWatchCommand(argv: string[], opts: Opts): Promise<Watch
   const sub = argv[0];
   const rest = argv.slice(1);
   if (!sub) throw new Error(WATCH_HELP);
-  const { args, flags } = parseArgs(rest);
+  const { args, flags, multi } = parseArgs(rest);
+  for (const k of Object.keys(flags)) if (!WATCH_KNOWN_FLAGS.has(k)) throw new Error(`unknown flag: --${k}`);
   const json = !!flags.json;
   const profile = str(flags, "profile");
 
@@ -186,7 +195,7 @@ export async function runWatchCommand(argv: string[], opts: Opts): Promise<Watch
       auth: str(flags, "auth"),
       stateFile: str(flags, "state"),
       profile,
-      headers: parseHeaders(flags),
+      headers: parseHeaders(flags, multi),
       authCheck: parseAuthCheck(flags),
       autoReauth: !!flags["auto-reauth"],
       confirmCount: flags.confirm !== undefined ? Number(flags.confirm) : undefined,
@@ -271,7 +280,7 @@ export async function runWatchCommand(argv: string[], opts: Opts): Promise<Watch
       auth: str(flags, "auth"),
       stateFile: str(flags, "state"),
       profile,
-      headers: parseHeaders(flags),
+      headers: parseHeaders(flags, multi),
       authCheck: parseAuthCheck(flags),
       autoReauth: flags["auto-reauth"] !== undefined ? !!flags["auto-reauth"] : undefined,
       confirmCount: flags.confirm !== undefined ? Number(flags.confirm) : undefined,

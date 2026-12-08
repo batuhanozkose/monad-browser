@@ -56,15 +56,22 @@ export function renderWatchList(watches: Watch[], ui: Ui): string {
   }
   const out: string[] = [];
   for (const w of watches) {
-    const status = w.lastError ? "error" : "ok";
-    const statusStyle: StyleName = w.lastError ? "del" : "ok";
-    const head = `${paint(ui, w.lastError ? ui.glyphs.fail : ui.glyphs.ok, statusStyle)} ${paint(ui, w.name, "title")}`;
+    const status = !w.enabled ? "paused" : w.authExpired ? "auth-expired" : w.lastError ? "error" : "ok";
+    const statusStyle: StyleName = !w.enabled ? "dim" : (w.authExpired || w.lastError) ? "del" : "ok";
+    const glyph = !w.enabled ? ui.glyphs.info : (w.authExpired || w.lastError) ? ui.glyphs.fail : ui.glyphs.ok;
+    const head = `${paint(ui, glyph, statusStyle)} ${paint(ui, w.name, "title")}`;
+    const tags = [
+      paint(ui, w.kind, "role"),
+      `every ${formatDuration(w.everySeconds * 1000)}`,
+      w.enabled ? `next ${nextLabel(w.nextCheckAt)}` : "paused",
+      ...(w.auth ? [paint(ui, `auth:${w.auth}`, "accent")] : []),
+      ...(w.lastTier ? [paint(ui, `[${w.lastTier}]`, "dim")] : []),
+    ].join(` ${ui.glyphs.dot} `);
     if (ui.width >= 70) {
-      const bits = `${paint(ui, w.kind, "role")} ${ui.glyphs.dot} every ${formatDuration(w.everySeconds * 1000)} ${ui.glyphs.dot} next ${nextLabel(w.nextCheckAt)}`;
-      out.push(head + "  " + bits + "  " + paint(ui, status, statusStyle));
+      out.push(head + "  " + tags + "  " + paint(ui, status, statusStyle));
     } else {
       out.push(head);
-      out.push(`  ${paint(ui, w.kind, "role")} ${ui.glyphs.dot} every ${formatDuration(w.everySeconds * 1000)} ${ui.glyphs.dot} next ${nextLabel(w.nextCheckAt)} ${ui.glyphs.dot} ${paint(ui, status, statusStyle)}`);
+      out.push(`  ${tags} ${ui.glyphs.dot} ${paint(ui, status, statusStyle)}`);
     }
     out.push(`  ${label(ui, "source")}${paint(ui, truncate(w.source, Math.max(20, ui.width - 12), ui.glyphs.ellipsis), "url")}`);
     if (w.lastError) out.push(`  ${label(ui, "error")}${paint(ui, truncate(w.lastError, Math.max(20, ui.width - 12), ui.glyphs.ellipsis), "del")}`);

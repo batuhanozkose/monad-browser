@@ -200,8 +200,8 @@ after(() => {
   try { rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore */ }
 });
 
-test("SDK exports & version 0.3.0", () => {
-  assert.equal(VERSION, "0.3.0");
+test("SDK exports & version 0.3.1", () => {
+  assert.equal(VERSION, "0.3.1");
   assert.equal(typeof Browser, "function");
   assert.equal(typeof ActionError, "function");
   assert.equal(detectNotifyFormat("https://hooks.slack.com/services/a/b/c"), "slack");
@@ -492,14 +492,70 @@ test("Saved Flows (record -> save -> tiered HTTP replay with --where/--fields/--
   assert.equal(parsedRun.count, 2);
 });
 
-test("MCP flag injection protection", { skip }, () => {
+test("MCP flag injection protection, strict arg validation, local commands & full annotated screenshot", { skip }, () => {
   const input = [
     { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } },
     { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "browser_command", arguments: { argv: ["--allowed-domains", "*", "open", "https://example.com"] } } },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "browser_snapshot", arguments: { bogusKey: true } } },
+    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "browser_command", arguments: { argv: ["skills", "list"] } } },
+    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "browser_command", arguments: { argv: ["watch", "list", "--json"] } } },
+    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "browser_command", arguments: { argv: ["auth", "list", "--json"] } } },
+    { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "browser_open", arguments: { url: `${base}/shadow-forms` } } },
+    { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "browser_screenshot", arguments: { full: true, annotate: true } } },
   ].map((m) => JSON.stringify(m)).join("\n") + "\n";
   const out = execFileSync(process.execPath, [cli, "mcp"], { env, input, encoding: "utf8" }).trim().split("\n").map((l) => JSON.parse(l));
   assert.equal(out[1].result.isError, true);
   assert.match(out[1].result.content[0].text, /cannot be passed via MCP/);
+  assert.equal(out[2].result.isError, true);
+  assert.match(out[2].result.content[0].text, /unexpected argument "bogusKey"/);
+  assert.equal(out[3].result.isError, undefined);
+  assert.match(out[3].result.content[0].text, /^watch\t/m);
+  assert.equal(out[4].result.isError, undefined);
+  assert.ok(Array.isArray(JSON.parse(out[4].result.content[0].text).watches));
+  assert.equal(out[5].result.isError, undefined);
+  assert.ok(Array.isArray(JSON.parse(out[5].result.content[0].text).profiles));
+  assert.equal(out[7].result.isError, undefined);
+  assert.equal(out[7].result.content[0].type, "image");
+  assert.ok(out[7].result.content[1]?.text.includes("@"));
+});
+
+test("Full-page annotated screenshot works even without prior snapshot + CLI help & watch/auth flag hygiene", { skip }, async () => {
+  // Full-page annotated screenshot directly after open (no prior snapshot!)
+  mb("open", `${base}/shadow-forms`);
+  const fullShot = join(home, "full-annot.png");
+  const shotOut = mb("screenshot", fullShot, "--full", "--annotate");
+  assert.match(shotOut, /^ok /);
+  assert.match(shotOut, /\[\d+\] @\d+/);
+  assert.ok(existsSync(fullShot));
+
+  // Unknown flags rejected by watch and local auth commands
+  const badWatch = mbRaw("watch", "list", "--bogus-flag");
+  assert.equal(badWatch.status, 1);
+  assert.match(badWatch.stderr, /unknown flag: --bogus-flag/);
+  const badAuth = mbRaw("auth", "list", "--bogus-flag");
+  assert.equal(badAuth.status, 1);
+  assert.match(badAuth.stderr, /unknown flag: --bogus-flag/);
+
+  // Repeatable flags (--param, --header) preserved by parseArgs
+  const { parseArgs } = await import("../dist/commands.js");
+  const p = parseArgs(["--param", "a=1", "--param", "b=2", "--header", "X-A: 1", "--header", "X-B: 2"]);
+  assert.deepEqual(p.multi.param, ["a=1", "b=2"]);
+  assert.deepEqual(p.multi.header, ["X-A: 1", "X-B: 2"]);
+
+  // Modular skills catalog
+  assert.match(mb("skills", "list"), /^core\t/m);
+  assert.match(mb("skills", "list"), /^watch\t/m);
+  assert.match(mb("skills", "list"), /^auth\t/m);
+  assert.match(mb("skills", "list"), /^flows\t/m);
+  assert.match(mb("skills", "get", "watch"), /Watch 2\.0/);
+
+  // Zero broken flags or fallback descriptions across ALL canonical commands in help.ts
+  const { commandHelp, commandNames } = await import("../dist/help.js");
+  for (const name of commandNames()) {
+    const h = commandHelp(name) || "";
+    assert.doesNotMatch(h, /see the usage line above/, `help for ${name} has undocumented flag`);
+    assert.doesNotMatch(h, /^\s+---[a-z]/m, `help for ${name} has bogus hyphen flag`);
+  }
 });
 
 test("Native C11 thin client (36 KB) handles all v0.3 commands, TTY color UI & --json parity", { skip }, () => {

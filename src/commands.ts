@@ -19,18 +19,24 @@ export type Ctx = {
   live?: { get(): LiveServerHandle | undefined; set(h: LiveServerHandle | undefined): void };
 };
 type Flags = Record<string, string | boolean>;
-type Cmd = { usage: string; run: (ctx: Ctx, args: string[], flags: Flags) => Promise<string> };
+type Cmd = { usage: string; run: (ctx: Ctx, args: string[], flags: Flags, multi?: Record<string, string[]>) => Promise<string> };
 
-export function parseArgs(argv: string[]): { args: string[]; flags: Flags } {
-  const args: string[] = [], flags: Flags = {};
+export function parseArgs(argv: string[]): { args: string[]; flags: Flags; multi: Record<string, string[]> } {
+  const args: string[] = [], flags: Flags = {}, multi: Record<string, string[]> = {};
+  const setVal = (k: string, v: string) => {
+    flags[k] = v;
+    (multi[k] ??= []).push(v);
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--") { args.push(...argv.slice(i + 1)); break; }
     if (a.startsWith("--")) {
-      const [k, v] = a.slice(2).split("=", 2);
-      if (v !== undefined) flags[k] = v;
+      const eq = a.indexOf("=");
+      const k = eq >= 0 ? a.slice(2, eq) : a.slice(2);
+      const v = eq >= 0 ? a.slice(eq + 1) : undefined;
+      if (v !== undefined) setVal(k, v);
       else if (BOOL_FLAGS.has(k) || i + 1 >= argv.length || argv[i + 1].startsWith("-")) flags[k] = true;
-      else flags[k] = argv[++i];
+      else setVal(k, argv[++i]);
     } else if (/^-[a-zA-Z]$/.test(a)) flags[SHORT[a[1]] ?? a[1]] = true;
     // Clustered short flags (-is, -isd) only when every letter is a real short flag, so a value
     // such as `-hello` or a negative-looking selector stays a positional argument.
@@ -38,7 +44,7 @@ export function parseArgs(argv: string[]): { args: string[]; flags: Flags } {
       for (const ch of a.slice(1)) flags[SHORT[ch]] = true;
     else args.push(a);
   }
-  return { args, flags };
+  return { args, flags, multi };
 }
 const BOOL_FLAGS = new Set([
   "full", "interactive", "json", "no-snapshot", "snapshot", "headful", "diff", "submit", "cache",
@@ -194,8 +200,8 @@ export const COMMANDS: Record<string, Cmd> = {
       const name = args[0] ?? `screenshot-${Date.now()}.${jpeg ? "jpg" : "png"}`;
       const out = resolvePath(dir, name);
       if (flags.annotate) {
-        if (flags.full) throw new Error("--annotate supports viewport or element screenshots, not --full");
-        const shot = await ctx.browser.annotatedScreenshot({ target, format, quality });
+        if (flags.full && target) throw new Error("--full and --on cannot be combined");
+        const shot = await ctx.browser.annotatedScreenshot({ fullPage: !!flags.full, target, format, quality });
         mkdirSync(dir, { recursive: true });
         writeFileSync(out, shot.buffer);
         return `ok ${out} (${Math.round(shot.buffer.length / 1024)} KB)\n${shot.legend.join("\n")}`;
@@ -665,16 +671,18 @@ export const COMMANDS: Record<string, Cmd> = {
   },
   flow: {
     usage: "flow record start|stop|clear | flow steps [--json] | flow save <name> [--param k=v] [--output id] [--from N] [--to N] [--description text] | flow run <name> [--param k=v] [--where k=v] [--fields a,b] [--limit N] [--auth NAME] [--timeout ms] | flow list [--origin host] | flow show <name> | flow delete <name>",
-    async run(ctx, args, flags) {
+    async run(ctx, args, flags, multi) {
       need(args, 1, this.usage);
       const sub = args[0];
       const { deleteFlow, listFlows, loadFlow, runSavedFlow, saveRecordedFlow } = await import("./flow.js");
-      const parseParamPairs = (raw: unknown): Record<string, string> => {
+      const parseParamPairs = (): Record<string, string> => {
         const out: Record<string, string> = {};
-        if (typeof raw !== "string") return out;
-        for (const item of raw.split(",")) {
-          const eq = item.indexOf("=");
-          if (eq > 0) out[item.slice(0, eq).trim()] = item.slice(eq + 1).trim();
+        const list = multi?.param?.length ? multi.param : (typeof flags.param === "string" ? [flags.param] : []);
+        for (const raw of list) {
+          for (const item of raw.split(",")) {
+            const eq = item.indexOf("=");
+            if (eq > 0) out[item.slice(0, eq).trim()] = item.slice(eq + 1).trim();
+          }
         }
         return out;
       };
@@ -698,7 +706,7 @@ export const COMMANDS: Record<string, Cmd> = {
         const flow = saveRecordedFlow(ctx.flow, {
           name: args[1],
           description: typeof flags.description === "string" ? flags.description : undefined,
-          params: parseParamPairs(flags.param),
+          params: parseParamPairs(),
           outputId: typeof flags.output === "string" ? flags.output : undefined,
           from: flags.from !== undefined ? Number(flags.from) : undefined,
           to: flags.to !== undefined ? Number(flags.to) : undefined,
@@ -709,7 +717,7 @@ export const COMMANDS: Record<string, Cmd> = {
         need(args, 2, this.usage);
         const r = await runSavedFlow({
           name: args[1],
-          params: parseParamPairs(flags.param),
+          params: parseParamPairs(),
           where: typeof flags.where === "string" ? flags.where : undefined,
           fields: typeof flags.fields === "string" ? flags.fields.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
           limit: flags.limit !== undefined ? Number(flags.limit) : undefined,
@@ -854,8 +862,8 @@ export async function dispatch(ctx: Ctx, argv: string[]): Promise<string> {
   const [name, ...rest] = argv;
   const cmd = COMMANDS[name];
   if (!cmd) throw new Error(`unknown command: ${name}\n\n${helpText()}`);
-  const { args, flags } = parseArgs(rest);
+  const { args, flags, multi } = parseArgs(rest);
   if (flags.help) return `usage: mb ${cmd.usage}`;
   for (const k of Object.keys(flags)) if (!KNOWN_FLAGS.has(k)) throw new Error(`unknown flag: --${k}`);
-  return cmd.run(ctx, args, flags);
+  return cmd.run(ctx, args, flags, multi);
 }

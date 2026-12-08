@@ -667,7 +667,6 @@ A page opened and captured with `mb open` + `mb screenshot`:
 - **`run` scripts are trusted, not sandboxed.** See the note above.
 - **Full-page snapshot cost scales with page size.** Use `--viewport` (~7 ms, 45× fewer tokens),
   `--selector`, `--root @N`, `-i`, or `-d` on giant pages.
-- **`screenshot --annotate` is viewport/element only.** Full-page annotation is not supported yet.
 - **`read` HTML fallback is heuristic.** Markdown and `llms.txt` are exact; HTML is stripped with a
   small readability pass. Use `--outline`/`--filter`, or a snapshot, when structure matters.
 - **`set device` ships a small preset table** (Desktop, iPhone 15/SE, Pixel 7, iPad); use
