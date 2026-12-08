@@ -63,7 +63,17 @@ jobs:
         run: node --test test/e2e.test.mjs
       - name: v0.3 tests
         if: steps.chrome.outputs.found == 'true'
-        run: node --test test/v03.test.mjs
+        shell: bash
+        run: |
+          set +e
+          out=$(node --test test/v03.test.mjs 2>&1)
+          rc=$?
+          echo "$out"
+          if [ $rc -ne 0 ]; then
+            summary=$(printf '%s\n' "$out" | grep -E "not ok |error:|Error:|AssertionError|actual|expected" | head -n 12 | tr '\n' ' ')
+            echo "::error title=v0.3 test failure::$summary"
+          fi
+          exit $rc
       - name: watch render e2e
         if: steps.chrome.outputs.found == 'true'
         run: node --test --test-name-pattern='render uses Chrome' test/watch-e2e.test.mjs
