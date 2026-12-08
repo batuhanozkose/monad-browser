@@ -1888,6 +1888,10 @@ export async function runWatchForeground(opts: ForegroundOptions = {}): Promise<
   const stdout = (s: string) => process.stdout.write(s.endsWith("\n") ? s : s + "\n");
   const say = (s: string) => stderr(opts.formatStatus ? opts.formatStatus(s) : s);
   const leaseToken = `fg-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  let ownsLease = false;
+  // Keep the lease alive while a slow check (render, reauth) is still running.
+  const leaseRenewal = setInterval(() => { if (ownsLease) acquireSchedulerLease(leaseToken, FOREGROUND_LEASE_MS, true); }, FOREGROUND_LEASE_MS / 4);
+  leaseRenewal.unref();
   const show = (o: CheckOutcome) => {
     if (o.fired) {
       if (opts.json) stdout(JSON.stringify(publicOutcome(o)));
@@ -1906,7 +1910,8 @@ export async function runWatchForeground(opts: ForegroundOptions = {}): Promise<
     let waitingOn: number | undefined;
     while (!ac.signal.aborted) {
       if (!hasEnabledWatches()) { say("no watchers left; stopping"); break; }
-      if (!acquireSchedulerLease(leaseToken, FOREGROUND_LEASE_MS, true)) {
+      ownsLease = acquireSchedulerLease(leaseToken, FOREGROUND_LEASE_MS, true);
+      if (!ownsLease) {
         const holder = schedulerLeaseHolder();
         if (holder !== waitingOn) { say(`another \`mb watch run\` (pid ${holder ?? "?"}) owns the watch scheduler; waiting`); waitingOn = holder; }
         await wait(opts.pollMs ?? 1000);
@@ -1918,7 +1923,6 @@ export async function runWatchForeground(opts: ForegroundOptions = {}): Promise<
       catch (e: any) { say(`watch: ${e?.message ?? e}`); }
       for (const w of due) {
         if (ac.signal.aborted) break;
-        acquireSchedulerLease(leaseToken, FOREGROUND_LEASE_MS, true);
         try {
           show(await checkAndApply(w, {
             render: opts.render,
@@ -1932,6 +1936,7 @@ export async function runWatchForeground(opts: ForegroundOptions = {}): Promise<
     }
     return 0;
   } finally {
+    clearInterval(leaseRenewal);
     releaseSchedulerLease(leaseToken);
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
