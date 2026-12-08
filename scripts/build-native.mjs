@@ -21,8 +21,8 @@ if (process.env.MONAD_SKIP_NATIVE_BUILD === "1") {
 const forceGo = process.argv.includes("--go");
 const hostOnly = process.argv.includes("--host") || process.argv.includes("--c");
 
-function hasCmd(cmd) {
-  const r = spawnSync(cmd, ["--version"], { stdio: "ignore", windowsHide: true });
+function hasCmd(cmd, arg = "--version") {
+  const r = spawnSync(cmd, [arg], { stdio: "ignore", windowsHide: true });
   return !r.error && r.status === 0;
 }
 
@@ -57,7 +57,7 @@ if (hostOnly && !forceGo) {
 }
 
 const goBin = process.platform === "win32" ? "go.exe" : "go";
-if (!forceGo && !hasCmd(goBin)) {
+if (!forceGo && !hasCmd(goBin, "version")) {
   if (buildHostC()) process.exit(0);
   console.error("build:native: neither cc/clang nor go found on PATH.");
   process.exit(1);
