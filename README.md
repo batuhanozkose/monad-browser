@@ -688,7 +688,7 @@ npm run test:matrix       # every command through bash/pwsh/cmd against real Chr
 ```
 
 CI runs typecheck, build and all 102 unit + e2e + v0.3 tests on Ubuntu, macOS arm64, macOS x64 and
-Windows; compiles both the C11 (`native/mb.c`) and Go (`native/main.go`) thin clients; and runs
+Windows; compiles both the C11 (`native/c/mb.c`) and Go (`native/main.go`) thin clients; and runs
 the 259-step cross-shell command matrix ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
 
 ## Status & roadmap

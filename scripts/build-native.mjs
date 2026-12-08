@@ -29,7 +29,7 @@ function hasCmd(cmd) {
 function buildHostC() {
   const out = nativeBinaryPath(root, process.platform, process.arch);
   if (!out) return false;
-  const src = join(root, "native", "mb.c");
+  const src = join(root, "native", "c", "mb.c");
   if (!existsSync(src)) return false;
   if (process.platform === "win32") {
     const cc = hasCmd("clang") ? "clang" : hasCmd("gcc") ? "gcc" : null;

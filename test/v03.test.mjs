@@ -290,6 +290,7 @@ test("Shadow DOM piercing, strict form preconditions, special inputs, disambigua
     const tmpFile = join(home, "chosen.txt");
     writeFileSync(tmpFile, "hi");
     await b.chooseFiles("#chooser-btn", [tmpFile]);
+    for (let i = 0; i < 20 && (await b.text("#chosen")) !== "chosen.txt"; i++) await new Promise((r) => setTimeout(r, 50));
     assert.equal(await b.text("#chosen"), "chosen.txt");
 
     // Keyboard Shift mapping & paste

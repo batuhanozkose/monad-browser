@@ -1990,6 +1990,8 @@ export class Browser {
         return { ok: true, finalUrl, status: mainStatus, value: snap.text };
       }
       if (mode === "visual") {
+        // Flush 2 animation frames so software-rendered <canvas> / SPA paints commit before capture.
+        await evalIn("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))").catch(() => {});
         const shotParams: any = { format: "png" };
         if (opts.selector) {
           const box = await evalIn(`(() => {

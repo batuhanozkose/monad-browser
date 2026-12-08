@@ -56,7 +56,7 @@ jobs:
         if: matrix.name == 'linux-amd64'
         run: |
           mkdir -p out
-          cc -std=c11 -O2 -Wall -Wextra -o out/mb-linux-amd64 native/mb.c
+          cc -std=c11 -O2 -Wall -Wextra -o out/mb-linux-amd64 native/c/mb.c
           strip out/mb-linux-amd64
           ls -lh out/mb-linux-amd64
 
@@ -65,7 +65,7 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq gcc-aarch64-linux-gnu
           mkdir -p out
-          aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -o out/mb-linux-arm64 native/mb.c
+          aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -o out/mb-linux-arm64 native/c/mb.c
           aarch64-linux-gnu-strip out/mb-linux-arm64
           ls -lh out/mb-linux-arm64
 
@@ -73,7 +73,7 @@ jobs:
         if: matrix.name == 'darwin-arm64'
         run: |
           mkdir -p out
-          cc -arch arm64 -std=c11 -O2 -Wall -Wextra -o out/mb-darwin-arm64 native/mb.c
+          cc -arch arm64 -std=c11 -O2 -Wall -Wextra -o out/mb-darwin-arm64 native/c/mb.c
           strip -x out/mb-darwin-arm64
           file out/mb-darwin-arm64 && ls -lh out/mb-darwin-arm64
 
@@ -81,7 +81,7 @@ jobs:
         if: matrix.name == 'darwin-amd64'
         run: |
           mkdir -p out
-          cc -arch x86_64 -std=c11 -O2 -Wall -Wextra -o out/mb-darwin-amd64 native/mb.c
+          cc -arch x86_64 -std=c11 -O2 -Wall -Wextra -o out/mb-darwin-amd64 native/c/mb.c
           strip -x out/mb-darwin-amd64
           file out/mb-darwin-amd64 && ls -lh out/mb-darwin-amd64
 
@@ -90,7 +90,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path out | Out-Null
-          gcc -std=c11 -O2 -Wall -Wextra -o out/mb-windows-amd64.exe native/mb.c
+          gcc -std=c11 -O2 -Wall -Wextra -o out/mb-windows-amd64.exe native/c/mb.c
           strip out/mb-windows-amd64.exe
           Get-Item out/mb-windows-amd64.exe | Format-Table Name, Length
 
