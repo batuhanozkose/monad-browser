@@ -636,7 +636,7 @@ await browser.close();
 | `MONAD_AUTO_CONNECT` | – | set to `1` to auto-attach to a running Chrome |
 | `MONAD_WATCH_NOTIFY_URL` | – | default webhook URL (`ntfy`, Slack, Discord, Telegram, JSON) or `os` |
 | `MONAD_WATCH_BROWSER_IDLE_MS` | `60000` | close idle Chrome in `watch run` / watch-only daemon after this many ms or a duration (`90000`, `60s`, `5m`; `0` = immediate, `off` = keep warm) |
-| `MONAD_WATCH_BLOCK_RESOURCES` | `1` | auto-block images/fonts/media (+ stylesheets on `network:`) in non-visual watch renders (`0` disables) |
+| `MONAD_WATCH_BLOCK_RESOURCES` | `1` | auto-block images/fonts/media (+ fulfill `network:` stylesheets with empty `200 text/css`) in non-visual watch renders (`0` or per-watcher `--no-block-resources` disables) |
 | `MONAD_WATCH_HISTORY_MAX_BYTES` | `5242880` | max size per `watch-logs/*.jsonl` file before rotation (5 MB) |
 | `MONAD_WATCH_HISTORY_MAX_LINES` | `5000` | max history lines kept per watcher |
 | `MONAD_LOW_MEMORY` | – | set to `1` (or pass `--low-memory`) to cap Chrome V8 heap (`MONAD_CHROME_MAX_OLD_SPACE_MB`, default `256`) & caches |
@@ -710,7 +710,7 @@ Chrome render, auth-expiry guard + `--auto-reauth`, visual diff, delta/debounce/
 hooks), Saved Flows, WebMCP discovery/invoke, zero-dep Live View (`mb live`), `--allowed-domains`
 containment, `mb install`, and programmatic TypeScript SDK. **v0.3.3:** `--browser-idle 60s` now
 closes idle Chrome after 60 s, `watch run` owns the scheduler over a background daemon, idle ticks no
-longer rewrite `watches.json`, bounded Live View / flow memory, and baseline x86-64 Linux binaries. Next: Docker / E2B image templates and
+longer rewrite `watches.json`, bounded Live View / flow memory, and baseline x86-64 Linux binaries. **v0.3.4:** `network:` stylesheet blocking fulfills with empty `200 text/css` so webpack/Vite/Vue CSS chunk loaders never throw `CSS_CHUNK_LOAD_FAILED`, plus per-watcher `--no-block-resources` / `--block-resources`. Next: Docker / E2B image templates and
 per-platform npm optional package publishing.
 
 ## License

@@ -1,6 +1,6 @@
 {
   "name": "monad-browser",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Ultra-fast, turnkey browser CLI & Watch 2.0 engine for AI agents: compact AX snapshots, encrypted auth vault, saved flows, raw CDP. Zero runtime dependencies.",
   "type": "module",
   "main": "./dist/index.js",

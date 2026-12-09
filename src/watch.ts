@@ -42,6 +42,7 @@ export type Watch = {
   condition: Condition;
   everySeconds: number;
   render: boolean;
+  blockResources?: boolean;
   waitFor?: string;
   script?: string;
   auth?: string;
@@ -657,6 +658,7 @@ function normalizeWatch(raw: any): Watch | undefined {
     repo: typeof raw.repo === "string" ? raw.repo : undefined,
     extract, condition, everySeconds,
     render: !!raw.render,
+    blockResources: raw.blockResources === false ? false : undefined,
     waitFor: typeof raw.waitFor === "string" && raw.waitFor ? raw.waitFor : undefined,
     script: typeof raw.script === "string" && raw.script ? raw.script : undefined,
     auth: typeof raw.auth === "string" && raw.auth ? raw.auth : undefined,
@@ -1121,6 +1123,7 @@ async function fetchWatchDetailed(w: Watch, opts: WatchCheckOptions = {}): Promi
         networkPattern: w.extract.networkPattern,
         script: scriptSrc,
         authCheck: w.authCheck,
+        blockResources: w.blockResources,
       });
       if (r.authExpired) {
         throw new WatchFetchError(r.authReason ?? "authentication expired", { status: r.status, authExpired: true });
@@ -1457,6 +1460,7 @@ export type AddWatchOptions = {
   every: string;
   name?: string;
   render?: boolean;
+  blockResources?: boolean;
   waitFor?: string;
   script?: string;
   auth?: string;
@@ -1505,6 +1509,7 @@ function buildWatchDraft(opts: AddWatchOptions): Watch {
   return {
     name: baseName, kind, source, repo, extract, condition, everySeconds,
     render: !!opts.render,
+    blockResources: opts.blockResources === false ? false : undefined,
     waitFor: opts.waitFor?.trim() || undefined,
     script: opts.script?.trim() || undefined,
     auth: opts.auth?.trim() || undefined,
@@ -1582,7 +1587,7 @@ export async function resumeWatch(name: string): Promise<Watch> {
 }
 
 export type EditWatchPatch = Partial<Pick<AddWatchOptions,
-  "every" | "condition" | "extract" | "render" | "waitFor" | "script" | "auth" | "stateFile" |
+  "every" | "condition" | "extract" | "render" | "blockResources" | "waitFor" | "script" | "auth" | "stateFile" |
   "profile" | "headers" | "authCheck" | "autoReauth" | "confirmCount" | "cooldown" | "threshold" |
   "exec" | "notify" | "notifyUrl" | "notifyFormat"
 >>;
@@ -1596,6 +1601,7 @@ export async function editWatch(name: string, patch: EditWatchPatch): Promise<Wa
     if (patch.extract !== undefined) w.extract = parseExtract(patch.extract, w.kind, patch.threshold);
     else if (patch.threshold !== undefined && w.extract.mode === "visual") w.extract.threshold = patch.threshold;
     if (patch.render !== undefined) w.render = patch.render;
+    if (patch.blockResources !== undefined) w.blockResources = patch.blockResources === false ? false : undefined;
     if (patch.waitFor !== undefined) w.waitFor = patch.waitFor || undefined;
     if (patch.script !== undefined) w.script = patch.script || undefined;
     if (patch.auth !== undefined) {
@@ -1982,6 +1988,7 @@ export function publicWatch(w: Watch) {
     name: w.name, kind: w.kind, source: w.source, repo: w.repo ?? null,
     extract: w.extract, condition: w.condition, everySeconds: w.everySeconds,
     every: formatDuration(w.everySeconds * 1000), render: w.render,
+    blockResources: w.blockResources !== false,
     waitFor: w.waitFor ?? null, auth: w.auth ?? null, stateFile: w.stateFile ?? null,
     profile: w.profile ?? null, autoReauth: !!w.autoReauth,
     confirmCount: w.confirmCount ?? 1, cooldownSeconds: w.cooldownSeconds ?? 0,

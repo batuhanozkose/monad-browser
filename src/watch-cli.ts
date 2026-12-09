@@ -36,11 +36,17 @@ function parseHeaders(flags: Record<string, string | boolean>, multi?: Record<st
 }
 
 const WATCH_KNOWN_FLAGS = new Set([
-  "kind", "extract", "condition", "every", "name", "render", "wait-for", "script",
+  "kind", "extract", "condition", "every", "name", "render", "block-resources", "no-block-resources", "wait-for", "script",
   "auth", "state", "profile", "header", "headers", "auth-check", "expect-url", "login-url",
   "auto-reauth", "confirm", "cooldown", "threshold", "exec", "notify", "notify-url",
   "notify-format", "json", "limit", "help", "browser-idle", "low-memory",
 ]);
+
+function parseBlockResources(flags: Record<string, string | boolean>): boolean | undefined {
+  if (flags["no-block-resources"]) return false;
+  if (flags["block-resources"]) return true;
+  return undefined;
+}
 
 // A bare --browser-idle number is seconds; a bare MONAD_WATCH_BROWSER_IDLE_MS number is milliseconds.
 export function parseBrowserIdleMs(flags: Record<string, string | boolean>): number {
@@ -227,6 +233,7 @@ export async function runWatchCommand(argv: string[], opts: Opts): Promise<Watch
       every: every ?? "5m",
       name: str(flags, "name"),
       render: !!flags.render,
+      blockResources: parseBlockResources(flags),
       waitFor: str(flags, "wait-for"),
       script: str(flags, "script"),
       auth: str(flags, "auth"),
@@ -312,6 +319,7 @@ export async function runWatchCommand(argv: string[], opts: Opts): Promise<Watch
       condition: str(flags, "condition"),
       extract: str(flags, "extract"),
       render: flags.render !== undefined ? !!flags.render : undefined,
+      blockResources: parseBlockResources(flags),
       waitFor: str(flags, "wait-for"),
       script: str(flags, "script"),
       auth: str(flags, "auth"),

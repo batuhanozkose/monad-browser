@@ -1840,7 +1840,20 @@ export class Browser {
         if (mode === "network") patterns.push({ resourceType: "Stylesheet", requestStage: "Request" });
         on("Fetch.requestPaused", (p) => {
           blockedResources++;
-          void send("Fetch.failRequest", { requestId: p.requestId, errorReason: "BlockedByClient" }).catch(() => {});
+          if (p.resourceType === "Stylesheet") {
+            // Fulfill with empty 200 text/css so webpack/Vite/Vue CSS chunk loaders never throw CSS_CHUNK_LOAD_FAILED (#11).
+            void send("Fetch.fulfillRequest", {
+              requestId: p.requestId,
+              responseCode: 200,
+              responseHeaders: [
+                { name: "content-type", value: "text/css; charset=utf-8" },
+                { name: "access-control-allow-origin", value: "*" },
+              ],
+              body: "",
+            }).catch(() => {});
+          } else {
+            void send("Fetch.failRequest", { requestId: p.requestId, errorReason: "BlockedByClient" }).catch(() => {});
+          }
         });
         await send("Fetch.enable", { patterns }).catch(() => {});
       }

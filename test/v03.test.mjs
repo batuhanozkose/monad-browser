@@ -194,6 +194,16 @@ const server = http.createServer((req, res) => {
     res.end('<!doctype html><title>Bearer SPA</title><link rel="stylesheet" href="/asset.css"><img src="/asset.png" width="4" height="4"><div id="out"></div><script>fetch("/api/bearer-metrics", { headers: { "Authorization": "Bearer ' + st.bearerToken + '", "X-Tenant-Id": "acme" } }).then(r=>r.json()).then(d=>{ document.getElementById("out").textContent = String(d.value); });</script>');
     return;
   }
+  if (u.pathname === "/spa-css-chunk") {
+    res.setHeader("content-type", "text/html");
+    res.end('<!doctype html><title>CSS Chunk SPA</title><div id="out"></div><script>' +
+      'const l = document.createElement("link"); l.rel = "stylesheet"; l.href = "/asset.css";' +
+      'l.onerror = () => { location.href = "/login"; };' +
+      'l.onload = () => { fetch("/api/bearer-metrics", { headers: { "Authorization": "Bearer ' + st.bearerToken + '", "X-Tenant-Id": "acme" } }).then(r=>r.json()).then(d=>{ document.getElementById("out").textContent = String(d.value); }); };' +
+      'document.head.appendChild(l);' +
+      '</script>');
+    return;
+  }
   if (u.pathname === "/api/bearer-metrics") {
     if (req.headers.authorization !== "Bearer " + st.bearerToken || req.headers["x-tenant-id"] !== "acme") {
       res.writeHead(401, { "content-type": "application/json" });
@@ -234,8 +244,8 @@ after(() => {
   try { rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore */ }
 });
 
-test("SDK exports & version 0.3.3", () => {
-  assert.equal(VERSION, "0.3.3");
+test("SDK exports & version 0.3.4", () => {
+  assert.equal(VERSION, "0.3.4");
   assert.equal(typeof Browser, "function");
   assert.equal(typeof ActionError, "function");
   assert.equal(detectNotifyFormat("https://hooks.slack.com/services/a/b/c"), "slack");
@@ -654,6 +664,16 @@ test("Issue #8: idle Chrome sleep, encrypted Tier 2 Bearer SPA fast-path, resour
     const hitsAfterNet = (await ctrl()).assetHits;
     assert.equal(hitsAfterNet.img, 0, "images must be blocked in non-visual network watch");
     assert.equal(hitsAfterNet.css, 0, "stylesheets must be blocked in network watch");
+
+    // Stylesheet blocking fulfills with empty 200 text/css so webpack/Vite/Vue CSS chunk loaders never fire onerror (#11)
+    await ctrl({ __resetAssets: true });
+    const chunkRes = await b.renderInContext({
+      url: `${base}/spa-css-chunk`, extractMode: "network", networkPattern: "**/api/bearer-metrics", waitFor: "css:#out",
+    });
+    assert.equal(chunkRes.ok, true);
+    assert.equal(chunkRes.authExpired, undefined);
+    assert.match(chunkRes.networkBody ?? "", /"value":42/);
+    assert.equal((await ctrl()).assetHits.css, 0, "CSS chunk must be fulfilled without hitting origin server");
 
     // Visual mode keeps resources unblocked
     await ctrl({ __resetAssets: true });

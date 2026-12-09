@@ -11,6 +11,7 @@ import {
   publicOutcome, publicWatch, readWatchFile, releasesFeedUrl, shouldFire, splitCommand,
   truncateBytes, watchFile, writeWatchFile, mutateWatchFile,
   parseIdleMs, claimDueWatches, acquireSchedulerLease, releaseSchedulerLease, MAX_EVENT_SUMMARY_BYTES,
+  addWatch, editWatch,
 } from "../dist/watch.js";
 import { parseBrowserIdleMs } from "../dist/watch-cli.js";
 import { extractCss, extractText, parseHtml, querySelectorAll } from "../dist/watch-html.js";
@@ -354,6 +355,35 @@ test("a foreground watch run takes the scheduler lease from the daemon", () => {
     releaseSchedulerLease("fg-1");
     assert.equal(acquireSchedulerLease("daemon"), true);
     releaseSchedulerLease("daemon");
+  } finally {
+    if (old === undefined) delete process.env.MONAD_HOME;
+    else process.env.MONAD_HOME = old;
+  }
+});
+
+test("per-watcher blockResources: false persists and forwards to renderContext (#11)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mb-watch-block-"));
+  const old = process.env.MONAD_HOME;
+  process.env.MONAD_HOME = dir;
+  try {
+    const seen = [];
+    const renderContext = async (opts) => {
+      seen.push(opts.blockResources);
+      return { ok: true, finalUrl: opts.url, status: 200, html: "ok", value: "ok" };
+    };
+    const { watch } = await addWatch({
+      source: "https://example.com/app",
+      name: "no-block",
+      every: "5m",
+      render: true,
+      blockResources: false,
+    }, { renderContext });
+    assert.equal(watch.blockResources, false);
+    assert.deepEqual(seen, [false]);
+    assert.equal(readWatchFile().file.watches[0].blockResources, false);
+    const updated = await editWatch("no-block", { blockResources: true });
+    assert.equal(updated.blockResources, undefined);
+    assert.equal(publicWatch(updated).blockResources, true);
   } finally {
     if (old === undefined) delete process.env.MONAD_HOME;
     else process.env.MONAD_HOME = old;

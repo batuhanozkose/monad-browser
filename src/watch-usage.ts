@@ -11,6 +11,7 @@ commands:
       --every <duration>             required; 30s, 5m, 1h, 1d
       --name <name>                  default: derived from source + extraction
       --render                       render in an isolated Chrome context (JS/SPA pages)
+      --no-block-resources           keep images/fonts/media/stylesheets during Chrome render
       --wait-for <spec>              wait before extracting: css:<sel> | text:<str> | fn:<js> | <ms>
       --script <file.js>             run page JS before extracting
       --auth <vault-name>            use encrypted auth vault session/credentials (mb auth capture|save)
