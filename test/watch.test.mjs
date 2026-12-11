@@ -10,7 +10,7 @@ import {
   inferKind, normalizeHttpUrl, normalizeRepo, parseCondition, parseDuration, parseJsonPath,
   publicOutcome, publicWatch, readWatchFile, releasesFeedUrl, shouldFire, splitCommand,
   truncateBytes, watchFile, writeWatchFile, mutateWatchFile,
-  parseIdleMs, claimDueWatches, claimWatches, applyOutcome, checkWatches, acquireSchedulerLease, releaseSchedulerLease, MAX_EVENT_SUMMARY_BYTES,
+  parseIdleMs, claimDueWatches, claimWatches, applyOutcome, applyOutcomes, createOutcomeBatcher, checkWatches, acquireSchedulerLease, releaseSchedulerLease, MAX_EVENT_SUMMARY_BYTES,
   addWatch, editWatch, pauseWatch, removeWatch,
 } from "../dist/watch.js";
 import { parseBrowserIdleMs } from "../dist/watch-cli.js";
@@ -447,6 +447,45 @@ test("stale outcomes are fenced across lease reclaim, delete/recreate, pause and
     assert.notEqual(recreated.id, wA.id);
     assert.equal(await applyOutcome({ ...okB, next: "stale-recreate", watchId: wA.id, attemptToken: undefined }), undefined);
     assert.equal(readWatchFile().file.watches[0].lastValue, "v1");
+  } finally {
+    if (old === undefined) delete process.env.MONAD_HOME;
+    else process.env.MONAD_HOME = old;
+  }
+});
+
+
+test("applyOutcomes & createOutcomeBatcher commit batches atomically without losing concurrent edits (#15)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mb-watch-batch-"));
+  const old = process.env.MONAD_HOME;
+  process.env.MONAD_HOME = dir;
+  try {
+    const now = Date.now();
+    const watches = Array.from({ length: 10 }, (_, i) => ({
+      id: `id-${i}`, name: `w${i}`, kind: "page", source: `https://example.com/${i}`,
+      extract: { mode: "text" }, condition: { op: "changed" }, everySeconds: 300,
+      render: false, notify: false, cwd: dir, enabled: true, createdAt: now, updatedAt: now,
+      nextCheckAt: now, lastValue: "v0", lastHash: hashValue("v0"),
+      consecutiveErrors: 0, totalFires: 0, events: [],
+    }));
+    writeWatchFile({ version: 1, watches });
+
+    const batcher = createOutcomeBatcher({ maxSize: 32, flushMs: 30 });
+    const pending = [];
+    for (let i = 0; i < 8; i++) {
+      pending.push(batcher.submit({
+        name: `w${i}`, kind: "page", source: `https://example.com/${i}`, condition: { op: "changed" },
+        at: now + 1000, ok: true, fired: false, changed: false, previous: "v0", next: "v0", diff: "",
+        nextCheckAt: now + 301_000, backoffMs: 0, watchId: `id-${i}`,
+      }));
+    }
+    // Concurrent edit to w9 while batch is buffered
+    await editWatch("w9", { every: "15m" });
+    await batcher.flush();
+    const results = await Promise.all(pending);
+    assert.equal(results.filter(Boolean).length, 8);
+    const file = readWatchFile().file;
+    assert.equal(file.watches.find((w) => w.name === "w9").everySeconds, 900, "concurrent edit preserved");
+    assert.equal(file.watches.find((w) => w.name === "w0").lastCheckAt, now + 1000);
   } finally {
     if (old === undefined) delete process.env.MONAD_HOME;
     else process.env.MONAD_HOME = old;

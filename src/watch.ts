@@ -1303,80 +1303,147 @@ function addEvent(w: Watch, event: WatchEvent) {
   if (w.events.length > MAX_EVENTS) w.events.length = MAX_EVENTS;
 }
 
+function applyOutcomeInLock(w: Watch, outcome: CheckOutcome): Watch | undefined {
+  // Fence stale results: reject if watch was deleted/recreated, reclaimed by another worker, or edited/paused.
+  if (outcome.watchId && w.id && w.id !== outcome.watchId) return undefined;
+  if (outcome.attemptToken && w.attemptToken !== outcome.attemptToken) return undefined;
+  if (outcome.configVersion !== undefined && (w.configVersion ?? 0) !== outcome.configVersion) return undefined;
+
+  if (outcome.ok && outcome.discoveredApiHeaders && Object.keys(outcome.discoveredApiHeaders).length) {
+    saveWatchApiHeaders(outcome.name, outcome.discoveredApiHeaders);
+  }
+  if (outcome.ok && outcome.visualBase64) {
+    try {
+      mkdirSync(watchCacheDir(), { recursive: true });
+      writeFileSync(watchVisualPath(outcome.name), Buffer.from(outcome.visualBase64, "base64"), { mode: 0o600 });
+    } catch { /* non-fatal */ }
+  }
+  w.checkingUntil = undefined;
+  w.attemptToken = undefined;
+  w.updatedAt = outcome.at;
+  w.lastCheckAt = outcome.at;
+  if (!outcome.ok) {
+    w.consecutiveErrors += 1;
+    w.lastError = truncateBytes(outcome.error ?? "check failed", 512);
+    w.lastErrorAt = outcome.at;
+    w.nextCheckAt = outcome.nextCheckAt;
+    w.authExpired = outcome.authExpired || undefined;
+    const kind: WatchEventKind = outcome.authExpired ? "auth-expired" : "error";
+    addEvent(w, { at: outcome.at, kind, summary: "", error: w.lastError });
+    appendWatchHistory(w.name, { at: outcome.at, kind, error: w.lastError });
+    return w;
+  }
+  const first = !w.lastHash;
+  w.consecutiveErrors = 0;
+  w.lastError = undefined;
+  w.lastErrorAt = undefined;
+  w.authExpired = undefined;
+  w.lastTier = outcome.tier;
+  if (outcome.etag !== undefined) w.etag = outcome.etag;
+  if (outcome.lastModified !== undefined) w.lastModified = outcome.lastModified;
+  if (outcome.discoveredApiUrl) w.discoveredApiUrl = outcome.discoveredApiUrl;
+  if (outcome.discoveredApiMethod) w.discoveredApiMethod = outcome.discoveredApiMethod;
+  if (outcome.suppressedBy === "confirm") {
+    w.pendingStreak = (w.pendingStreak ?? 0) + 1;
+  } else if (outcome.fired || !outcome.changed) {
+    w.pendingStreak = undefined;
+  }
+  w.lastValue = truncateBytes(outcome.next, MAX_VALUE_BYTES);
+  w.lastHash = hashValue(w.lastValue);
+  w.nextCheckAt = outcome.nextCheckAt;
+  if (outcome.reauthenticated) {
+    addEvent(w, { at: outcome.at, kind: "reauth", summary: `auto re-authenticated via vault "${w.auth}"` });
+  }
+  if (first) {
+    addEvent(w, { at: outcome.at, kind: "baseline", summary: "baseline set" });
+    appendWatchHistory(w.name, { at: outcome.at, kind: "baseline", value: w.lastValue, tier: outcome.tier });
+  } else if (outcome.fired) {
+    w.lastFiredAt = outcome.at;
+    w.totalFires += 1;
+    const summary = truncateBytes(outcome.diff, 4096);
+    addEvent(w, { at: outcome.at, kind: "fired", summary });
+    appendWatchHistory(w.name, { at: outcome.at, kind: "fired", value: w.lastValue, diff: summary, tier: outcome.tier });
+  } else if (outcome.changed) {
+    appendWatchHistory(w.name, { at: outcome.at, kind: "sample", value: w.lastValue, tier: outcome.tier });
+  }
+  for (const err of outcome.hookErrors ?? []) {
+    w.lastError = truncateBytes(`hook: ${err}`, 512);
+    w.lastErrorAt = outcome.at;
+    addEvent(w, { at: outcome.at, kind: "hook-error", summary: "", error: w.lastError });
+  }
+  return w;
+}
+
+/** Persist a batch of check results under one lock using O(1) Map lookup and one atomic write. */
+export async function applyOutcomes(outcomes: CheckOutcome[]): Promise<(Watch | undefined)[]> {
+  if (!outcomes.length) return [];
+  let anyApplied = false;
+  return mutateWatchFile((file) => {
+    const byName = new Map<string, Watch>();
+    for (const w of file.watches) byName.set(w.name, w);
+    return outcomes.map((outcome) => {
+      const w = byName.get(outcome.name);
+      if (!w) return undefined;
+      const updated = applyOutcomeInLock(w, outcome);
+      if (updated) anyApplied = true;
+      return updated ? structuredClone(updated) : undefined;
+    });
+  }, { skipWrite: () => !anyApplied });
+}
+
 /** Persist one check result: validate lease/identity under lock before mutating state, vault, visual cache or history. */
 export async function applyOutcome(outcome: CheckOutcome): Promise<Watch | undefined> {
-  return mutateWatchFile((file) => {
-    const w = file.watches.find((x) => x.name === outcome.name);
-    if (!w) return undefined;
-    // Fence stale results: reject if watch was deleted/recreated, reclaimed by another worker, or edited/paused.
-    if (outcome.watchId && w.id && w.id !== outcome.watchId) return undefined;
-    if (outcome.attemptToken && w.attemptToken !== outcome.attemptToken) return undefined;
-    if (outcome.configVersion !== undefined && (w.configVersion ?? 0) !== outcome.configVersion) return undefined;
+  return (await applyOutcomes([outcome]))[0];
+}
 
-    if (outcome.ok && outcome.discoveredApiHeaders && Object.keys(outcome.discoveredApiHeaders).length) {
-      saveWatchApiHeaders(outcome.name, outcome.discoveredApiHeaders);
-    }
-    if (outcome.ok && outcome.visualBase64) {
+export type OutcomeBatcher = {
+  submit: (outcome: CheckOutcome) => Promise<Watch | undefined>;
+  flush: () => Promise<void>;
+};
+
+/** Buffer check outcomes and commit them in batches (maxSize or flushMs); critical events flush immediately. */
+export function createOutcomeBatcher(opts: { maxSize?: number; flushMs?: number } = {}): OutcomeBatcher {
+  const maxSize = Math.max(1, opts.maxSize ?? 32);
+  const flushMs = Math.max(5, opts.flushMs ?? 100);
+  type Entry = { outcome: CheckOutcome; resolve: (w: Watch | undefined) => void; reject: (e: unknown) => void };
+  let pending: Entry[] = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let inflight: Promise<void> = Promise.resolve();
+
+  const flushNow = (): Promise<void> => {
+    if (timer) { clearTimeout(timer); timer = undefined; }
+    if (!pending.length) return inflight;
+    const batch = pending;
+    pending = [];
+    inflight = inflight.then(async () => {
       try {
-        mkdirSync(watchCacheDir(), { recursive: true });
-        writeFileSync(watchVisualPath(outcome.name), Buffer.from(outcome.visualBase64, "base64"), { mode: 0o600 });
-      } catch { /* non-fatal */ }
-    }
-    w.checkingUntil = undefined;
-    w.attemptToken = undefined;
-    w.updatedAt = outcome.at;
-    w.lastCheckAt = outcome.at;
-    if (!outcome.ok) {
-      w.consecutiveErrors += 1;
-      w.lastError = truncateBytes(outcome.error ?? "check failed", 512);
-      w.lastErrorAt = outcome.at;
-      w.nextCheckAt = outcome.nextCheckAt;
-      w.authExpired = outcome.authExpired || undefined;
-      const kind: WatchEventKind = outcome.authExpired ? "auth-expired" : "error";
-      addEvent(w, { at: outcome.at, kind, summary: "", error: w.lastError });
-      appendWatchHistory(w.name, { at: outcome.at, kind, error: w.lastError });
-      return w;
-    }
-    const first = !w.lastHash;
-    w.consecutiveErrors = 0;
-    w.lastError = undefined;
-    w.lastErrorAt = undefined;
-    w.authExpired = undefined;
-    w.lastTier = outcome.tier;
-    if (outcome.etag !== undefined) w.etag = outcome.etag;
-    if (outcome.lastModified !== undefined) w.lastModified = outcome.lastModified;
-    if (outcome.discoveredApiUrl) w.discoveredApiUrl = outcome.discoveredApiUrl;
-    if (outcome.discoveredApiMethod) w.discoveredApiMethod = outcome.discoveredApiMethod;
-    if (outcome.suppressedBy === "confirm") {
-      w.pendingStreak = (w.pendingStreak ?? 0) + 1;
-    } else if (outcome.fired || !outcome.changed) {
-      w.pendingStreak = undefined;
-    }
-    w.lastValue = truncateBytes(outcome.next, MAX_VALUE_BYTES);
-    w.lastHash = hashValue(w.lastValue);
-    w.nextCheckAt = outcome.nextCheckAt;
-    if (outcome.reauthenticated) {
-      addEvent(w, { at: outcome.at, kind: "reauth", summary: `auto re-authenticated via vault "${w.auth}"` });
-    }
-    if (first) {
-      addEvent(w, { at: outcome.at, kind: "baseline", summary: "baseline set" });
-      appendWatchHistory(w.name, { at: outcome.at, kind: "baseline", value: w.lastValue, tier: outcome.tier });
-    } else if (outcome.fired) {
-      w.lastFiredAt = outcome.at;
-      w.totalFires += 1;
-      const summary = truncateBytes(outcome.diff, 4096);
-      addEvent(w, { at: outcome.at, kind: "fired", summary });
-      appendWatchHistory(w.name, { at: outcome.at, kind: "fired", value: w.lastValue, diff: summary, tier: outcome.tier });
-    } else if (outcome.changed) {
-      appendWatchHistory(w.name, { at: outcome.at, kind: "sample", value: w.lastValue, tier: outcome.tier });
-    }
-    for (const err of outcome.hookErrors ?? []) {
-      w.lastError = truncateBytes(`hook: ${err}`, 512);
-      w.lastErrorAt = outcome.at;
-      addEvent(w, { at: outcome.at, kind: "hook-error", summary: "", error: w.lastError });
-    }
-    return w;
-  });
+        const res = await applyOutcomes(batch.map((e) => e.outcome));
+        batch.forEach((e, i) => e.resolve(res[i]));
+      } catch (err) {
+        batch.forEach((e) => e.reject(err));
+      }
+    });
+    return inflight;
+  };
+
+  return {
+    submit(outcome: CheckOutcome): Promise<Watch | undefined> {
+      return new Promise((resolve, reject) => {
+        pending.push({ outcome, resolve, reject });
+        const critical = outcome.fired || outcome.authExpired || !outcome.ok;
+        if (critical || pending.length >= maxSize) {
+          void flushNow();
+        } else if (!timer) {
+          timer = setTimeout(() => { void flushNow(); }, flushMs);
+          if (typeof timer.unref === "function") timer.unref();
+        }
+      });
+    },
+    async flush(): Promise<void> {
+      while (pending.length) await flushNow();
+      await inflight;
+    },
+  };
 }
 
 export async function checkAndApply(w: Watch, opts: WatchCheckOptions = {}): Promise<CheckOutcome> {
