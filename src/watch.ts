@@ -1,7 +1,7 @@
 // Watchers 2.0: authenticated dashboard / page / API / visual / RSS / GitHub release monitoring,
 // 3-tier execution (HTTP+ETag -> API HTTP -> isolated Chrome BrowserContext), auth-expiry guard &
 // auto-reauth, anti-flapping confirm/cooldown, rich hooks & append-only JSONL history. Zero deps.
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve as resolvePath } from "node:path";
@@ -65,6 +65,9 @@ export type Watch = {
   lastCheckAt?: number;
   nextCheckAt: number;
   checkingUntil?: number;
+  id?: string;
+  attemptToken?: string;
+  configVersion?: number;
   lastValue: string;
   lastHash: string;
   etag?: string;
@@ -123,6 +126,10 @@ export type CheckOutcome = {
   backoffMs: number;
   retryAfterMs?: number;
   hookErrors?: string[];
+  watchId?: string;
+  attemptToken?: string;
+  configVersion?: number;
+  stale?: boolean;
 };
 
 export const WATCH_TICK_MS = 5_000;
@@ -681,6 +688,9 @@ function normalizeWatch(raw: any): Watch | undefined {
     lastCheckAt: Number.isFinite(raw.lastCheckAt) ? Number(raw.lastCheckAt) : undefined,
     nextCheckAt: Number.isFinite(raw.nextCheckAt) ? Number(raw.nextCheckAt) : Date.now(),
     checkingUntil: Number.isFinite(raw.checkingUntil) ? Number(raw.checkingUntil) : undefined,
+    id: typeof raw.id === "string" && raw.id ? raw.id : undefined,
+    attemptToken: typeof raw.attemptToken === "string" && raw.attemptToken ? raw.attemptToken : undefined,
+    configVersion: Number.isFinite(raw.configVersion) ? Number(raw.configVersion) : undefined,
     lastValue: typeof raw.lastValue === "string" ? raw.lastValue : "",
     lastHash: typeof raw.lastHash === "string" ? raw.lastHash : "",
     etag: typeof raw.etag === "string" ? raw.etag : undefined,
@@ -1210,6 +1220,7 @@ function errorOutcome(w: Watch, at: number, message: string, authExpired = false
     name: w.name, kind: w.kind, source: w.source, condition: w.condition, at,
     ok: false, fired: false, changed: false, previous: w.lastValue, next: "", diff: "",
     error: message, authExpired, nextCheckAt: at + delay, backoffMs: delay,
+    watchId: w.id, attemptToken: w.attemptToken, configVersion: w.configVersion,
   };
 }
 
@@ -1271,6 +1282,7 @@ export async function checkWatch(w: Watch, opts: WatchCheckOptions = {}): Promis
       reauthenticated,
       suppressedBy,
       nextCheckAt: at + w.everySeconds * 1000, backoffMs: 0,
+      watchId: w.id, attemptToken: w.attemptToken, configVersion: w.configVersion,
     };
   } catch (e: any) {
     const errs = w.consecutiveErrors + 1;
@@ -1281,6 +1293,7 @@ export async function checkWatch(w: Watch, opts: WatchCheckOptions = {}): Promis
       error: e?.message ?? String(e),
       authExpired: !!e?.authExpired,
       nextCheckAt: at + delay, backoffMs: delay, retryAfterMs: e?.retryAfterMs,
+      watchId: w.id, attemptToken: w.attemptToken, configVersion: w.configVersion,
     };
   }
 }
@@ -1290,21 +1303,27 @@ function addEvent(w: Watch, event: WatchEvent) {
   if (w.events.length > MAX_EVENTS) w.events.length = MAX_EVENTS;
 }
 
-/** Persist one check result: baseline, value, ETag, discovered API, visual cache, fire counters, error/backoff and JSONL logs. */
+/** Persist one check result: validate lease/identity under lock before mutating state, vault, visual cache or history. */
 export async function applyOutcome(outcome: CheckOutcome): Promise<Watch | undefined> {
-  if (outcome.ok && outcome.discoveredApiHeaders && Object.keys(outcome.discoveredApiHeaders).length) {
-    saveWatchApiHeaders(outcome.name, outcome.discoveredApiHeaders);
-  }
-  if (outcome.ok && outcome.visualBase64) {
-    try {
-      mkdirSync(watchCacheDir(), { recursive: true });
-      writeFileSync(watchVisualPath(outcome.name), Buffer.from(outcome.visualBase64, "base64"), { mode: 0o600 });
-    } catch { /* non-fatal */ }
-  }
   return mutateWatchFile((file) => {
     const w = file.watches.find((x) => x.name === outcome.name);
     if (!w) return undefined;
+    // Fence stale results: reject if watch was deleted/recreated, reclaimed by another worker, or edited/paused.
+    if (outcome.watchId && w.id && w.id !== outcome.watchId) return undefined;
+    if (outcome.attemptToken && w.attemptToken !== outcome.attemptToken) return undefined;
+    if (outcome.configVersion !== undefined && (w.configVersion ?? 0) !== outcome.configVersion) return undefined;
+
+    if (outcome.ok && outcome.discoveredApiHeaders && Object.keys(outcome.discoveredApiHeaders).length) {
+      saveWatchApiHeaders(outcome.name, outcome.discoveredApiHeaders);
+    }
+    if (outcome.ok && outcome.visualBase64) {
+      try {
+        mkdirSync(watchCacheDir(), { recursive: true });
+        writeFileSync(watchVisualPath(outcome.name), Buffer.from(outcome.visualBase64, "base64"), { mode: 0o600 });
+      } catch { /* non-fatal */ }
+    }
     w.checkingUntil = undefined;
+    w.attemptToken = undefined;
     w.updatedAt = outcome.at;
     w.lastCheckAt = outcome.at;
     if (!outcome.ok) {
@@ -1362,14 +1381,32 @@ export async function applyOutcome(outcome: CheckOutcome): Promise<Watch | undef
 
 export async function checkAndApply(w: Watch, opts: WatchCheckOptions = {}): Promise<CheckOutcome> {
   const outcome = await checkWatch(w, opts);
+  const applied = await applyOutcome(outcome);
+  if (!applied) {
+    outcome.stale = true;
+    return outcome;
+  }
+  let hookErrors: string[] | undefined;
   if (outcome.fired) {
-    outcome.hookErrors = await runHooks(w, outcome);
+    hookErrors = await runHooks(w, outcome);
   } else if (outcome.authExpired && !w.authExpired && w.notify) {
     // Notify once on transition into auth-expired so user knows to refresh 2FA/SSO session!
     try { await runNotify(w, outcome, w.notifyUrl ?? notifyUrl(), "auth-expired"); }
-    catch (e: any) { outcome.hookErrors = [`notify: ${e?.message ?? e}`]; }
+    catch (e: any) { hookErrors = [`notify: ${e?.message ?? e}`]; }
   }
-  await applyOutcome(outcome);
+  if (hookErrors?.length) {
+    outcome.hookErrors = hookErrors;
+    await mutateWatchFile((file) => {
+      const cur = file.watches.find((x) => x.name === w.name && (!w.id || !x.id || x.id === w.id));
+      if (!cur) return undefined;
+      for (const err of hookErrors!) {
+        cur.lastError = truncateBytes(`hook: ${err}`, 512);
+        cur.lastErrorAt = outcome.at;
+        addEvent(cur, { at: outcome.at, kind: "hook-error", summary: "", error: cur.lastError });
+      }
+      return cur;
+    }).catch(() => {});
+  }
   return outcome;
 }
 
@@ -1383,6 +1420,7 @@ export async function claimDueWatches(now = Date.now(), limit = 4): Promise<Watc
       if (!isDue(w, now)) continue;
       w.checkingUntil = now + WATCH_LEASE_MS;
       w.nextCheckAt = now + WATCH_LEASE_MS;
+      w.attemptToken = randomUUID();
       w.updatedAt = now;
       claimed.push(structuredClone(w));
       if (claimed.length >= limit) break;
@@ -1403,6 +1441,7 @@ export async function claimWatches(names: string[], now = Date.now()): Promise<{
       if (w.checkingUntil && w.checkingUntil > now) { skipped.push(w.name); continue; }
       w.checkingUntil = now + WATCH_LEASE_MS;
       w.nextCheckAt = now + WATCH_LEASE_MS;
+      w.attemptToken = randomUUID();
       w.updatedAt = now;
       claimed.push(structuredClone(w));
     }
@@ -1426,27 +1465,52 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 
 export type CheckManyResult = { checked: number; fired: CheckOutcome[]; errors: CheckOutcome[]; skipped: string[] };
 
-/** Manually check one watcher or all enabled watchers, regardless of their next due time. */
+/** Manually check one watcher or all enabled watchers, claiming just-in-time per worker. */
 export async function checkWatches(target: string, opts: WatchCheckOptions = {}): Promise<CheckManyResult> {
   const { file } = readWatchFile();
   const selected = target === "all" ? file.watches.filter((w) => w.enabled) : file.watches.filter((w) => w.name === target);
   if (!selected.length) throw new Error(target === "all" ? "no watchers" : `no watcher named ${target}`);
-  const claim = await claimWatches(selected.map((w) => w.name), opts.now);
-  if (target !== "all" && claim.skipped.length)
-    throw new Error(`watch ${target} is already being checked; try again in a moment`);
-  const outcomes = await mapLimit(claim.claimed, 4, async (w) => {
-    try { return await checkAndApply(w, opts); }
-    catch (e: any) {
-      const failed = errorOutcome(w, Date.now(), e?.message ?? String(e), !!e?.authExpired);
+
+  if (target !== "all") {
+    const claim = await claimWatches([selected[0].name], opts.now ?? Date.now());
+    if (claim.skipped.length)
+      throw new Error(`watch ${target} is already being checked; try again in a moment`);
+    const outcomes = await mapLimit(claim.claimed, 1, async (w) => {
+      try { return await checkAndApply(w, opts); }
+      catch (e: any) {
+        const failed = errorOutcome(w, opts.now ?? Date.now(), e?.message ?? String(e), !!e?.authExpired);
+        await applyOutcome(failed).catch(() => {});
+        return failed;
+      }
+    });
+    return {
+      checked: claim.claimed.length,
+      fired: outcomes.filter((o) => o.fired && !o.stale),
+      errors: outcomes.filter((o) => !o.ok && !o.stale),
+      skipped: claim.skipped,
+    };
+  }
+
+  const skipped: string[] = [];
+  const outcomes: CheckOutcome[] = [];
+  await mapLimit(selected.map((w) => w.name), 4, async (name) => {
+    const claim = await claimWatches([name], opts.now ?? Date.now());
+    if (claim.skipped.length) { skipped.push(...claim.skipped); return; }
+    const w = claim.claimed[0];
+    if (!w) return;
+    try {
+      outcomes.push(await checkAndApply(w, opts));
+    } catch (e: any) {
+      const failed = errorOutcome(w, opts.now ?? Date.now(), e?.message ?? String(e), !!e?.authExpired);
       await applyOutcome(failed).catch(() => {});
-      return failed;
+      outcomes.push(failed);
     }
   });
   return {
-    checked: claim.claimed.length,
-    fired: outcomes.filter((o) => o.fired),
-    errors: outcomes.filter((o) => !o.ok),
-    skipped: claim.skipped,
+    checked: outcomes.length,
+    fired: outcomes.filter((o) => o.fired && !o.stale),
+    errors: outcomes.filter((o) => !o.ok && !o.stale),
+    skipped,
   };
 }
 
@@ -1526,6 +1590,7 @@ function buildWatchDraft(opts: AddWatchOptions): Watch {
     notifyFormat: opts.notifyFormat,
     cwd: opts.cwd || process.cwd(), enabled: true, createdAt: now, updatedAt: now,
     nextCheckAt: now + WATCH_LEASE_MS, checkingUntil: now + WATCH_LEASE_MS,
+    id: randomUUID(), attemptToken: randomUUID(), configVersion: 1,
     lastValue: "", lastHash: "", consecutiveErrors: 0, totalFires: 0, events: [],
   };
 }
@@ -1570,6 +1635,9 @@ export async function pauseWatch(name: string): Promise<Watch> {
     const w = file.watches.find((x) => x.name === name);
     if (!w) throw new Error(`no watcher named ${name}`);
     w.enabled = false;
+    w.configVersion = (w.configVersion ?? 0) + 1;
+    w.attemptToken = undefined;
+    w.checkingUntil = undefined;
     w.updatedAt = Date.now();
     return structuredClone(w);
   });
@@ -1622,6 +1690,9 @@ export async function editWatch(name: string, patch: EditWatchPatch): Promise<Wa
     if (patch.notify !== undefined) w.notify = patch.notify;
     if (patch.notifyUrl !== undefined) { w.notifyUrl = patch.notifyUrl || undefined; if (w.notifyUrl) w.notify = true; }
     if (patch.notifyFormat !== undefined) w.notifyFormat = patch.notifyFormat;
+    w.configVersion = (w.configVersion ?? 0) + 1;
+    w.attemptToken = undefined;
+    w.checkingUntil = undefined;
     w.updatedAt = Date.now();
     w.nextCheckAt = Date.now();
     return structuredClone(w);

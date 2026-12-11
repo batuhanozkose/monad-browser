@@ -10,8 +10,8 @@ import {
   inferKind, normalizeHttpUrl, normalizeRepo, parseCondition, parseDuration, parseJsonPath,
   publicOutcome, publicWatch, readWatchFile, releasesFeedUrl, shouldFire, splitCommand,
   truncateBytes, watchFile, writeWatchFile, mutateWatchFile,
-  parseIdleMs, claimDueWatches, acquireSchedulerLease, releaseSchedulerLease, MAX_EVENT_SUMMARY_BYTES,
-  addWatch, editWatch,
+  parseIdleMs, claimDueWatches, claimWatches, applyOutcome, checkWatches, acquireSchedulerLease, releaseSchedulerLease, MAX_EVENT_SUMMARY_BYTES,
+  addWatch, editWatch, pauseWatch, removeWatch,
 } from "../dist/watch.js";
 import { parseBrowserIdleMs } from "../dist/watch-cli.js";
 import { extractCss, extractText, parseHtml, querySelectorAll } from "../dist/watch-html.js";
@@ -384,6 +384,69 @@ test("per-watcher blockResources: false persists and forwards to renderContext (
     const updated = await editWatch("no-block", { blockResources: true });
     assert.equal(updated.blockResources, undefined);
     assert.equal(publicWatch(updated).blockResources, true);
+  } finally {
+    if (old === undefined) delete process.env.MONAD_HOME;
+    else process.env.MONAD_HOME = old;
+  }
+});
+
+
+test("stale outcomes are fenced across lease reclaim, delete/recreate, pause and edit (#14)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mb-watch-fence-"));
+  const old = process.env.MONAD_HOME;
+  process.env.MONAD_HOME = dir;
+  try {
+    const t0 = 1_700_000_000_000;
+    const renderContext = async (opts) => ({ ok: true, finalUrl: opts.url, status: 200, html: "v1", value: "v1" });
+    await addWatch({ source: "https://example.com/a", name: "w1", every: "5m", render: true }, { renderContext, now: t0 });
+
+    // Worker A claims w1 at t1
+    const t1 = t0 + 400_000;
+    const [wA] = (await claimWatches(["w1"], t1)).claimed;
+    assert.ok(wA.id && wA.attemptToken);
+
+    // Lease expires; Worker B reclaims w1 at t2
+    const t2 = t1 + 400_000;
+    const [wB] = (await claimWatches(["w1"], t2)).claimed;
+    assert.notEqual(wB.attemptToken, wA.attemptToken);
+
+    // Worker A finishes late with stale token -> must be rejected without touching B's lease or value
+    const staleA = {
+      name: "w1", kind: "page", source: wA.source, condition: wA.condition, at: t2 + 100,
+      ok: true, fired: true, changed: true, previous: "v1", next: "stale-A", diff: "v1 -> stale-A",
+      nextCheckAt: t2 + 300_000, backoffMs: 0,
+      watchId: wA.id, attemptToken: wA.attemptToken, configVersion: wA.configVersion,
+    };
+    assert.equal(await applyOutcome(staleA), undefined);
+    const afterStale = readWatchFile().file.watches[0];
+    assert.equal(afterStale.attemptToken, wB.attemptToken, "B's lease must survive stale A");
+    assert.equal(afterStale.lastValue, "v1");
+
+    // Worker B finishes -> accepted
+    const okB = {
+      ...staleA, next: "fresh-B", diff: "v1 -> fresh-B",
+      watchId: wB.id, attemptToken: wB.attemptToken, configVersion: wB.configVersion,
+    };
+    assert.ok(await applyOutcome(okB));
+    assert.equal(readWatchFile().file.watches[0].lastValue, "fresh-B");
+
+    // Edit invalidates in-flight claim
+    const [wC] = (await claimWatches(["w1"], t2 + 500_000)).claimed;
+    await editWatch("w1", { every: "10m" });
+    assert.equal(await applyOutcome({ ...okB, next: "stale-edit", watchId: wC.id, attemptToken: wC.attemptToken, configVersion: wC.configVersion }), undefined);
+    assert.equal(readWatchFile().file.watches[0].lastValue, "fresh-B");
+
+    // Pause invalidates in-flight claim
+    const [wD] = (await claimWatches(["w1"], t2 + 900_000)).claimed;
+    await pauseWatch("w1");
+    assert.equal(await applyOutcome({ ...okB, next: "stale-pause", watchId: wD.id, attemptToken: wD.attemptToken, configVersion: wD.configVersion }), undefined);
+
+    // Delete + recreate changes immutable watch id
+    await removeWatch("w1");
+    const { watch: recreated } = await addWatch({ source: "https://example.com/a", name: "w1", every: "5m", render: true }, { renderContext, now: t2 + 1_000_000 });
+    assert.notEqual(recreated.id, wA.id);
+    assert.equal(await applyOutcome({ ...okB, next: "stale-recreate", watchId: wA.id, attemptToken: undefined }), undefined);
+    assert.equal(readWatchFile().file.watches[0].lastValue, "v1");
   } finally {
     if (old === undefined) delete process.env.MONAD_HOME;
     else process.env.MONAD_HOME = old;
