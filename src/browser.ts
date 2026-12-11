@@ -10,6 +10,7 @@ import { takeSnapshot, newRefTable, elKey, DEFAULT_MAX_LINES, type El, type RefT
 import { SnapshotIndex, type SnapshotIndexStats } from "./snapshot-index.js";
 import { ObserveHub, type ObserveEvent } from "./observe.js";
 import { ContextPool, type ContextPoolStats } from "./context-pool.js";
+import { buildQueryExpression, parseFieldSpec, type QueryFieldSpec, type QueryOptions } from "./query.js";
 import { modifierBit, modifierKeyName, resolveKey } from "./keys.js";
 import { VERSION } from "./version.js";
 
@@ -886,6 +887,16 @@ export class Browser {
   /** Current tab's bounded AX SnapshotIndex stats (#19). */
   snapshotIndexStats(): SnapshotIndexStats {
     return this.tab().axIndex.stats();
+  }
+
+  /** Extract structured fields in a single browser round trip (#23). */
+  async query(rootSelector: string, fields: (string | QueryFieldSpec)[], opts: QueryOptions = {}): Promise<Record<string, string | null>[]> {
+    const tab = this.tab();
+    await this.ensureLive(tab);
+    const specs = fields.map((f) => (typeof f === "string" ? parseFieldSpec(f) : f));
+    const expr = buildQueryExpression(rootSelector, specs, opts);
+    const res = await this.evaluate(expr);
+    return Array.isArray(res) ? res : [];
   }
 
   /** Observe scoped selector/page text changes via ObserveHub (#21). */

@@ -577,6 +577,18 @@ export const COMMANDS: Record<string, Cmd> = {
       throw new Error(`usage: ${this.usage}`);
     },
   },
+  query: {
+    usage: "query <rootSelector> --field name=sel[@attr] [--field ...] [--limit N]",
+    async run(ctx, args, flags, multi) {
+      const rootSelector = args[0];
+      if (!rootSelector) throw new Error(`usage: mb ${this.usage}`);
+      const fields = multi?.field?.length ? multi.field : (typeof flags.field === "string" ? [flags.field] : []);
+      if (!fields.length) throw new Error("at least one --field name=selector[@attr] is required");
+      const limit = flags.limit !== undefined ? Number(flags.limit) : undefined;
+      const rows = await ctx.browser.query(rootSelector, fields, { limit });
+      return JSON.stringify(rows, null, 2);
+    },
+  },
   observe: {
     usage: "observe [--selector CSS] [--count N] [--interval MS] [--timeout MS] [--jsonl]",
     async run(ctx, _args, flags) {

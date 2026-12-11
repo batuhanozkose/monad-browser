@@ -1,5 +1,6 @@
 // Structured single-round-trip field extraction (#23).
-// Validates field specs (`name=selector[@attr]`) and passes selectors strictly as JSON data.
+// Validates field specs (`name=selector[@attr]`), rejects special/duplicate names,
+// and passes selectors strictly as JSON data without copying unbounded NodeLists.
 
 export type QueryFieldSpec = {
   name: string;
@@ -11,6 +12,8 @@ export type QueryOptions = {
   limit?: number;
 };
 
+const FORBIDDEN_FIELD_NAMES = new Set(["__proto__", "constructor", "prototype"]);
+
 /** Parse `name=selector` or `name=selector@attr` into a validated QueryFieldSpec. */
 export function parseFieldSpec(raw: string): QueryFieldSpec {
   const eq = raw.indexOf("=");
@@ -18,6 +21,9 @@ export function parseFieldSpec(raw: string): QueryFieldSpec {
   const name = raw.slice(0, eq).trim();
   const rhs = raw.slice(eq + 1).trim();
   if (!name || !rhs) throw new Error(`invalid field spec "${raw}" — name and selector are required`);
+  if (FORBIDDEN_FIELD_NAMES.has(name)) {
+    throw new Error(`forbidden field name "${name}"`);
+  }
   const at = rhs.lastIndexOf("@");
   if (at > 0 && /^[a-zA-Z_][a-zA-Z0-9_:-]*$/.test(rhs.slice(at + 1))) {
     const selector = rhs.slice(0, at).trim();
@@ -39,13 +45,22 @@ export function buildQueryExpression(
 ): string {
   if (!rootSelector.trim()) throw new Error("root selector is required");
   if (!fields.length) throw new Error("at least one field spec is required");
+  const seen = new Set<string>();
+  for (const f of fields) {
+    if (!f.name || FORBIDDEN_FIELD_NAMES.has(f.name)) throw new Error(`forbidden field name "${f.name}"`);
+    if (seen.has(f.name)) throw new Error(`duplicate field name "${f.name}"`);
+    seen.add(f.name);
+  }
   const limit = Math.max(1, Math.min(10_000, Math.floor(opts.limit ?? 500)));
   const payload = JSON.stringify({ rootSelector, fields, limit });
   return `(() => {
     const cfg = ${payload};
-    const roots = Array.from(document.querySelectorAll(cfg.rootSelector)).slice(0, cfg.limit);
-    return roots.map((root) => {
-      const row = {};
+    const list = document.querySelectorAll(cfg.rootSelector);
+    const count = Math.min(list.length, cfg.limit);
+    const out = new Array(count);
+    for (let i = 0; i < count; i++) {
+      const root = list[i];
+      const row = Object.create(null);
       for (const f of cfg.fields) {
         const el = f.selector === "." || f.selector === ":scope" ? root : root.querySelector(f.selector);
         if (!el) { row[f.name] = null; continue; }
@@ -53,11 +68,11 @@ export function buildQueryExpression(
           const v = el.getAttribute(f.attr);
           row[f.name] = v === null ? null : v;
         } else {
-          const text = (el.innerText ?? el.textContent ?? "").replace(/\\s+/g, " ").trim();
-          row[f.name] = text;
+          row[f.name] = (el.innerText ?? el.textContent ?? "").replace(/\\s+/g, " ").trim();
         }
       }
-      return row;
-    });
+      out[i] = row;
+    }
+    return out;
   })()`;
 }
