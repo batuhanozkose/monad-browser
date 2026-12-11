@@ -16,6 +16,7 @@ export type Ctx = {
   browser: Browser;
   cwd: string;
   signal?: AbortSignal;
+  streamLine?: (line: string) => void;
   flow?: FlowRecorder;
   live?: { get(): LiveServerHandle | undefined; set(h: LiveServerHandle | undefined): void };
 };
@@ -605,16 +606,20 @@ export const COMMANDS: Record<string, Cmd> = {
     },
   },
   observe: {
-    usage: "observe [--selector CSS] [--count N] [--interval MS] [--timeout MS] [--jsonl]",
+    usage: "observe [--selector CSS] [--count N] [--timeout MS] [--jsonl]",
     async run(ctx, _args, flags) {
+      const fmt = (e: { topic: string; revision: number; at: number; kind: string; value: string; dropped?: number }) =>
+        flags.jsonl ? JSON.stringify(e) : `[rev ${e.revision} ${e.kind}] ${e.value}`;
       const events = await ctx.browser.observe({
         selector: typeof flags.selector === "string" ? flags.selector : undefined,
         count: flags.count !== undefined ? Number(flags.count) : 2,
-        intervalMs: flags.interval !== undefined ? Number(flags.interval) : 150,
         timeoutMs: flags.timeout !== undefined ? Number(flags.timeout) : 5000,
+        signal: ctx.signal,
+        onEvent: ctx.streamLine ? (ev) => ctx.streamLine!(fmt(ev)) : undefined,
       });
+      if (ctx.streamLine) return "";
       if (flags.jsonl) return events.map((e) => formatObserveJsonl(e)).join("").trimEnd();
-      return events.map((e) => `[rev ${e.revision} ${e.kind}] ${e.value}`).join("\n");
+      return events.map((e) => fmt(e)).join("\n");
     },
   },
   diff: {

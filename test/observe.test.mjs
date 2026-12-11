@@ -67,3 +67,82 @@ test("Browser.observe streams event-driven MutationObserver changes immediately 
     await b.close();
   }
 });
+
+
+test("CLI mb observe --jsonl streams line 1 immediately over piped stdout before a delayed mutation (#21)", async () => {
+  const { spawn, execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const { createServer } = await import("node:http");
+  const { dirname, join } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const execFileAsync = promisify(execFile);
+  const here = dirname(fileURLToPath(import.meta.url));
+  const cli = join(here, "..", "dist", "cli.js");
+  const session = `obs-stream-${process.pid}`;
+  const env = { ...process.env, MONAD_SESSION: session, MONAD_NO_SANDBOX: "1" };
+
+  // Fixture page that only mutates when triggered via a separate HTTP channel (/trigger)
+  let resolveTrigger;
+  const triggerPromise = new Promise((r) => { resolveTrigger = r; });
+  const srv = createServer((req, res) => {
+    if (req.url === "/wait-change") {
+      triggerPromise.then(() => {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("updated-from-channel");
+      });
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(`<div id="box">initial-state</div><script>fetch('/wait-change').then(r=>r.text()).then(t=>{document.getElementById('box').textContent=t;});</script>`);
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const { port } = srv.address();
+
+  try {
+    await execFileAsync(process.execPath, [cli, "open", `http://127.0.0.1:${port}/`], { env });
+
+    const t0 = performance.now();
+    const child = spawn(process.execPath, [cli, "observe", "--selector", "#box", "--count", "2", "--timeout", "4000", "--jsonl"], {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const lines = [];
+    let firstLineMs = -1;
+    let buf = "";
+    const exited = new Promise((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", (code) => resolve(code));
+    });
+
+    child.stdout.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      let nl;
+      while ((nl = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        lines.push(JSON.parse(line));
+        if (lines.length === 1) {
+          firstLineMs = performance.now() - t0;
+          // Prove process is still alive when line 1 arrives, then trigger line 2!
+          assert.equal(child.exitCode, null, "process must still be alive when line 1 streams");
+          resolveTrigger();
+        }
+      }
+    });
+
+    const exitCode = await exited;
+    assert.equal(exitCode, 0);
+    assert.equal(lines.length, 2, "exactly 2 JSONL lines with no duplicates");
+    assert.equal(lines[0].kind, "initial");
+    assert.equal(lines[0].value, "initial-state");
+    assert.equal(lines[1].kind, "change");
+    assert.equal(lines[1].value, "updated-from-channel");
+    assert.equal(lines[1].revision, 2);
+    assert.ok(firstLineMs < 1500, `line 1 must stream immediately, not wait for 4000ms timeout (got ${firstLineMs.toFixed(1)}ms)`);
+  } finally {
+    try { await execFileAsync(process.execPath, [cli, "stop"], { env }); } catch { /* ignore */ }
+    await new Promise((r) => srv.close(r));
+  }
+});

@@ -179,6 +179,29 @@ export async function runDaemon(session: string, opts: BrowserOptions & { idleMi
       bump();
       const ac = new AbortController();
       socket.on("close", () => ac.abort());
+      // Streaming observe requests run out-of-band so they never block concurrent commands on the same session.
+      if ((req as any).stream && req.argv[0] === "observe") {
+        void (async () => {
+          const t0 = Date.now();
+          let res: Response;
+          try {
+            userUsedBrowser = true;
+            await startBrowser();
+            const out = await dispatch({
+              browser, cwd: req.cwd, signal: ac.signal, flow: flowRecorder,
+              streamLine: (evLine) => { if (!socket.destroyed && socket.writable) socket.write(JSON.stringify({ event: evLine }) + "\n"); },
+              live: { get: () => liveHandle, set: (h) => { liveHandle = h; } },
+            }, req.argv);
+            res = { ok: true, out };
+          } catch (e: any) {
+            res = { ok: false, error: e?.message ?? String(e) };
+          }
+          res.ms = Date.now() - t0;
+          if (!socket.destroyed) socket.end(JSON.stringify(res) + "\n");
+          bump();
+        })();
+        return;
+      }
       queue = queue.then(async () => {
         if (ac.signal.aborted) return;
         const t0 = Date.now();
@@ -199,12 +222,22 @@ export async function runDaemon(session: string, opts: BrowserOptions & { idleMi
             const isFlowCmd = req.argv[0] === "flow" || req.argv[0] === "live" || req.argv[0] === "status";
             const recStep = flowRecorder.active && !isFlowCmd ? flowRecorder.beginStep(req.argv, browser.fastInfo().url) : undefined;
             try {
-              const out = await dispatch({
-                browser, cwd: req.cwd, signal: ac.signal, flow: flowRecorder,
-                live: { get: () => liveHandle, set: (h) => { liveHandle = h; } },
-              }, req.argv);
-              if (recStep) flowRecorder.endStep(recStep, true, browser.fastInfo().url);
-              res = { ok: true, out };
+              const isStream = !!(req as any).stream;
+              const onSocketClose = () => ac.abort();
+              if (isStream) socket.once("close", onSocketClose);
+              try {
+                const out = await dispatch({
+                  browser, cwd: req.cwd, signal: ac.signal, flow: flowRecorder,
+                  streamLine: isStream
+                    ? (line) => { if (!socket.destroyed && socket.writable) socket.write(JSON.stringify({ event: line }) + "\n"); }
+                    : undefined,
+                  live: { get: () => liveHandle, set: (h) => { liveHandle = h; } },
+                }, req.argv);
+                if (recStep) flowRecorder.endStep(recStep, true, browser.fastInfo().url);
+                res = { ok: true, out };
+              } finally {
+                if (isStream) socket.off("close", onSocketClose);
+              }
             } catch (err: any) {
               if (recStep) flowRecorder.endStep(recStep, false, browser.fastInfo().url);
               throw err;
