@@ -14,6 +14,7 @@ import { buildQueryExpression, parseFieldSpec, type QueryFieldSpec, type QueryOp
 import { rankSnapshotLines } from "./snapshot-rank.js";
 import { runGuardedBatch, type GuardedStep, type GuardedBatchResult } from "./batch-run.js";
 import { PhaseProfiler, type ProfileSummary } from "./profiler.js";
+import { FlightRecorder, type FlightEvent } from "./flight-recorder.js";
 import { modifierBit, modifierKeyName, resolveKey } from "./keys.js";
 import { VERSION } from "./version.js";
 
@@ -259,6 +260,7 @@ export class Browser {
   flowCaptureListener?: (ev: { tabId: string; sessionId: string; request: NetRequest }) => void;
   private contextPool?: ContextPool<string>;
   private lastProfile?: ProfileSummary;
+  private flightRecorder?: FlightRecorder;
 
   constructor(private opts: BrowserOptions = {}) {
     if (opts.allowedDomains !== undefined) {
@@ -277,6 +279,8 @@ export class Browser {
   cdpUrl() { return this.chrome?.wsUrl ?? this.opts.cdpEndpoint ?? ""; }
   contextPoolStats(): ContextPoolStats | undefined { return this.contextPool?.stats(); }
   lastSnapshotProfile(): ProfileSummary | undefined { return this.lastProfile; }
+  flightEvents(): FlightEvent[] { return this.flightRecorder?.entries() ?? []; }
+  flightJsonl(): string { return this.flightRecorder?.exportJsonl() ?? ""; }
   lastSnapshotMeta() { const last = this.tab().last; return last ? { lines: last.lines, key: last.key, rev: last.rev } : undefined; }
   currentRevision() { return this.tab().rev; }
   currentTabSessionId() { return this.tab().sessionId; }
@@ -869,6 +873,16 @@ export class Browser {
     const prev = !opts.full && tab.last?.key === key ? tab.last : undefined;
     const rev = ++tab.rev;
     tab.last = { key, lines, rev };
+    if (this.flightRecorder) {
+      this.flightRecorder.record({
+        commandId: `snap-${rev}`,
+        revision: rev,
+        kind: "snapshot",
+        summary: `${lines.length} lines, ${res.refCount} refs`,
+        url,
+        ok: true,
+      });
+    }
     if (preVersion !== undefined && !extra.length && await this.docVersion() === preVersion && tab.last?.rev === rev) {
       tab.cache = { at: Date.now(), version: preVersion, sig, text: head + res.text };
     }
@@ -2554,6 +2568,8 @@ export class Browser {
       transferMode: "ReturnAsStream",
     });
     this.traceActive = true;
+    this.flightRecorder = new FlightRecorder();
+    this.flightRecorder.record({ commandId: "trace-start", revision: this.tab().rev, kind: "action", summary: "trace started", url: this.tab().url, ok: true });
   }
 
   async traceStop(path: string) {
@@ -2562,6 +2578,7 @@ export class Browser {
     await this.send("Tracing.end");
     const { stream } = await done;
     this.traceActive = false;
+    this.flightRecorder?.record({ commandId: "trace-stop", revision: this.tab().rev, kind: "action", summary: `trace saved`, url: this.tab().url, ok: true });
     if (!stream) throw new Error("Chrome did not return a trace stream");
     const chunks: Buffer[] = [];
     while (true) {
