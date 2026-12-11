@@ -1838,22 +1838,73 @@ export async function runExec(command: string, cwd: string, timeoutMs = 30_000, 
     env.MB_WATCH_EVENT = outcome.authExpired ? "auth-expired" : "fired";
     stdinJson = JSON.stringify(publicOutcome(outcome)) + "\n";
   }
+  const useGroup = process.platform !== "win32";
+  const graceMs = Math.min(1500, Math.max(150, Math.floor(timeoutMs / 4)));
+  const redact = (s: string) => s.replace(/(authorization|cookie|token|password|secret)\s*[:=]\s*(?:bearer\s+|basic\s+)?\S+/gi, "$1: [redacted]");
+
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(argv[0], argv.slice(1), { cwd, env, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    let settled = false;
+    let timedOut = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const child = spawn(argv[0], argv.slice(1), {
+      cwd, env, shell: false, windowsHide: true, detached: useGroup,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
     let stderr = "";
     child.stderr?.on("data", (d) => { if (stderr.length < 2048) stderr += String(d); });
     child.stdout?.resume();
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (killTimer) { clearTimeout(killTimer); killTimer = undefined; }
+      try { child.stdin?.destroy(); } catch { /* ignore */ }
+      try { child.stdout?.destroy(); } catch { /* ignore */ }
+      try { child.stderr?.destroy(); } catch { /* ignore */ }
+    };
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (err) reject(err);
+      else resolve();
+    };
+    const signalOwned = (sig: NodeJS.Signals) => {
+      if (!child.pid) return;
+      if (useGroup) {
+        try { process.kill(-child.pid, sig); return; } catch { /* fall through */ }
+      }
+      try { child.kill(sig); } catch { /* ignore */ }
+    };
+
     if (child.stdin) {
       child.stdin.on("error", () => {});
       if (stdinJson) child.stdin.write(stdinJson);
       child.stdin.end();
     }
-    const timer = setTimeout(() => { child.kill(); reject(new Error(`exec timed out after ${timeoutMs} ms`)); }, timeoutMs);
-    child.once("error", (e) => { clearTimeout(timer); reject(e); });
-    child.once("close", (code, signal) => {
-      clearTimeout(timer);
-      if (code === 0) resolve();
-      else reject(new Error(`exec exited ${code ?? signal}${stderr.trim() ? `: ${stderr.trim()}` : ""}`));
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      signalOwned("SIGTERM");
+      killTimer = setTimeout(() => {
+        signalOwned("SIGKILL");
+        finish(new Error(`exec timed out after ${timeoutMs} ms`));
+      }, graceMs);
+      if (typeof killTimer.unref === "function") killTimer.unref();
+    }, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+
+    child.once("error", (e) => finish(e instanceof Error ? e : new Error(String(e))));
+    child.once("exit", (code, signal) => {
+      if (timedOut) {
+        finish(new Error(`exec timed out after ${timeoutMs} ms`));
+        return;
+      }
+      if (code === 0) finish();
+      else {
+        const msg = redact(stderr.trim());
+        finish(new Error(`exec exited ${code ?? signal}${msg ? `: ${msg}` : ""}`));
+      }
     });
   });
 }

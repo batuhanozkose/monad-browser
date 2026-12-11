@@ -11,7 +11,7 @@ import {
   publicOutcome, publicWatch, readWatchFile, releasesFeedUrl, shouldFire, splitCommand,
   truncateBytes, watchFile, writeWatchFile, mutateWatchFile,
   parseIdleMs, claimDueWatches, claimWatches, applyOutcome, applyOutcomes, createOutcomeBatcher, checkWatches, acquireSchedulerLease, releaseSchedulerLease, MAX_EVENT_SUMMARY_BYTES,
-  addWatch, editWatch, pauseWatch, removeWatch,
+  addWatch, editWatch, pauseWatch, removeWatch, runExec,
 } from "../dist/watch.js";
 import { parseBrowserIdleMs } from "../dist/watch-cli.js";
 import { extractCss, extractText, parseHtml, querySelectorAll } from "../dist/watch-html.js";
@@ -509,4 +509,21 @@ test("reordered feed entries do not trigger contains filters and duplicate title
   ]);
   assert.match(dupFeed, /\[guid-1\]/);
   assert.match(dupFeed, /\[guid-2\]/);
+});
+
+
+test("runExec bounds shutdown, escalates SIGTERM->SIGKILL, and redacts sensitive stderr (#17)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mb-watch-exec-"));
+  await runExec(`"${process.execPath}" -e "process.exit(0)"`, dir, 5000);
+  await assert.rejects(
+    runExec(`"${process.execPath}" -e "console.error('Authorization: Bearer supersecret'); process.exit(1)"`, dir, 5000),
+    (err) => /\[redacted\]/.test(err.message) && !/supersecret/.test(err.message),
+  );
+  // Ignores SIGTERM -> must be escalated to SIGKILL within bounded time
+  const t0 = Date.now();
+  await assert.rejects(
+    runExec(`"${process.execPath}" -e "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"`, dir, 250),
+    /timed out/,
+  );
+  assert.ok(Date.now() - t0 < 2000, "escalation must complete within bounded grace period");
 });
