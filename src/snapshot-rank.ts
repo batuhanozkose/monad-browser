@@ -1,6 +1,6 @@
 // Task-relevant snapshot ranking under an explicit token budget without LLM calls (#24).
-// Prioritizes dialogs/errors, focus query matches, interactive controls (@refs), headings,
-// and landmarks while preserving original document order and omitting markers.
+// Prioritizes dialogs/errors, Unicode focus query matches, interactive controls (@refs), headings,
+// and landmarks while strictly honoring the token budget (including omission markers and separators).
 
 export type RankSnapshotOptions = {
   focus?: string;
@@ -13,12 +13,13 @@ export type RankedSnapshotResult = {
   keptLines: number;
   omittedLines: number;
   estimatedTokens: number;
+  mandatoryOverflow: boolean;
 };
 
-const estimateTokens = (s: string) => Math.max(1, Math.ceil(s.length / 4));
+const estimateTokens = (s: string) => (s.length === 0 ? 0 : Math.ceil(s.length / 4));
 
 function scoreLine(line: string, terms: string[], priority: "interactive" | "content"): { score: number; mandatory: boolean } {
-  const lower = line.toLowerCase();
+  const lower = line.toLocaleLowerCase();
   // Always keep page header, dialogs, alerts, and error messages.
   if (line.startsWith("# ") || /^(dialogs?:|alert|error\b)/i.test(line.trim()) || /\b(role="alert"|alertdialog|error|failed|invalid)\b/i.test(lower)) {
     return { score: 1000, mandatory: true };
@@ -36,51 +37,14 @@ function scoreLine(line: string, terms: string[], priority: "interactive" | "con
   return { score, mandatory: false };
 }
 
-/** Rank snapshot lines under an explicit token budget while preserving document order and refs. */
-export function rankSnapshotLines(text: string, opts: RankSnapshotOptions = {}): RankedSnapshotResult {
-  const lines = text.split("\n");
-  const budget = Math.max(32, Math.floor(opts.budgetTokens ?? 800));
-  const priority = opts.priority ?? "interactive";
-  const terms = (opts.focus ?? "")
-    .toLowerCase()
-    .split(/[^a-z0-9_$-]+/)
-    .filter((t) => t.length >= 2);
-
-  const scored = lines.map((line, idx) => {
-    const { score, mandatory } = scoreLine(line, terms, priority);
-    return { idx, line, score, mandatory, tokens: estimateTokens(line) };
-  });
-
-  const keep = new Set<number>();
-  let used = 0;
-
-  // 1. Mandatory lines (headers, dialogs, errors) always included first.
-  for (const item of scored) {
-    if (item.mandatory) {
-      keep.add(item.idx);
-      used += item.tokens;
-    }
-  }
-
-  // 2. Greedy selection by descending score, then original order.
-  const candidates = scored
-    .filter((x) => !x.mandatory)
-    .sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
-
-  for (const item of candidates) {
-    if (used + item.tokens > budget) continue;
-    keep.add(item.idx);
-    used += item.tokens;
-  }
-
-  // 3. Reconstruct in original document order with omission markers.
+function buildOutput(lines: string[], keep: Set<number>): { text: string; omitted: number } {
   const out: string[] = [];
   let omittedRun = 0;
   let totalOmitted = 0;
   for (let i = 0; i < lines.length; i++) {
     if (keep.has(i)) {
       if (omittedRun > 0) {
-        out.push(`  … (${omittedRun} lines omitted)`);
+        out.push(`  … (${omittedRun} omitted)`);
         omittedRun = 0;
       }
       out.push(lines[i]);
@@ -89,13 +53,65 @@ export function rankSnapshotLines(text: string, opts: RankSnapshotOptions = {}):
       totalOmitted++;
     }
   }
-  if (omittedRun > 0) out.push(`  … (${omittedRun} lines omitted)`);
+  if (omittedRun > 0) out.push(`  … (${omittedRun} omitted)`);
+  return { text: out.join("\n"), omitted: totalOmitted };
+}
 
-  const finalText = out.join("\n");
+/** Rank snapshot lines under an explicit token budget while preserving document order and refs. */
+export function rankSnapshotLines(text: string, opts: RankSnapshotOptions = {}): RankedSnapshotResult {
+  const lines = text.split("\n");
+  const budget = Math.max(16, Math.floor(opts.budgetTokens ?? 800));
+  const priority = opts.priority ?? "interactive";
+  // Unicode-aware tokenization so non-ASCII terms (e.g. Turkish "ürün", "ödeme") stay intact.
+  const terms = (opts.focus ?? "")
+    .toLocaleLowerCase()
+    .split(/[^\p{L}\p{N}_$-]+/u)
+    .filter((t) => t.length >= 2);
+
+  const scored = lines.map((line, idx) => {
+    const { score, mandatory } = scoreLine(line, terms, priority);
+    return { idx, line, score, mandatory, tokens: estimateTokens(line + "\n") };
+  });
+
+  const keep = new Set<number>();
+  const pickedOptional: number[] = [];
+
+  // 1. Mandatory lines (headers, dialogs, errors) always included first.
+  for (const item of scored) {
+    if (item.mandatory) keep.add(item.idx);
+  }
+  const mandatoryBuilt = buildOutput(lines, keep);
+  const mandatoryOverflow = estimateTokens(mandatoryBuilt.text) > budget;
+
+  // 2. Greedy selection of optional lines, checking exact rendered token count (including markers).
+  if (!mandatoryOverflow) {
+    const candidates = scored
+      .filter((x) => !x.mandatory)
+      .sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
+
+    for (const item of candidates) {
+      keep.add(item.idx);
+      const trial = buildOutput(lines, keep);
+      if (estimateTokens(trial.text) <= budget) {
+        pickedOptional.push(item.idx);
+      } else {
+        keep.delete(item.idx);
+      }
+    }
+  }
+
+  // 3. Final output guaranteed <= budget whenever !mandatoryOverflow.
+  let built = buildOutput(lines, keep);
+  while (!mandatoryOverflow && estimateTokens(built.text) > budget && pickedOptional.length > 0) {
+    keep.delete(pickedOptional.pop()!);
+    built = buildOutput(lines, keep);
+  }
+
   return {
-    text: finalText,
+    text: built.text,
     keptLines: keep.size,
-    omittedLines: totalOmitted,
-    estimatedTokens: estimateTokens(finalText),
+    omittedLines: built.omitted,
+    estimatedTokens: estimateTokens(built.text),
+    mandatoryOverflow,
   };
 }

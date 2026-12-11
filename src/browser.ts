@@ -11,6 +11,7 @@ import { SnapshotIndex, type SnapshotIndexStats } from "./snapshot-index.js";
 import { ObserveHub, type ObserveEvent } from "./observe.js";
 import { ContextPool, type ContextPoolStats } from "./context-pool.js";
 import { buildQueryExpression, parseFieldSpec, type QueryFieldSpec, type QueryOptions } from "./query.js";
+import { rankSnapshotLines } from "./snapshot-rank.js";
 import { modifierBit, modifierKeyName, resolveKey } from "./keys.js";
 import { VERSION } from "./version.js";
 
@@ -797,12 +798,12 @@ export class Browser {
    * page and option set. `full` forces a full snapshot and resets the baseline; `json` returns the
    * compact machine-applicable form (`full` | `unchanged` | `delta` + revision).
    */
-  async snapshot(opts: SnapshotOptions & { diff?: boolean; full?: boolean; json?: boolean; cacheMs?: number; selector?: string; rootRef?: string } = {}) {
+  async snapshot(opts: SnapshotOptions & { diff?: boolean; full?: boolean; json?: boolean; cacheMs?: number; selector?: string; rootRef?: string; focus?: string; budget?: number; priority?: "interactive" | "content" } = {}) {
     const tab = this.tab();
     await this.ensureLive(tab);
     if (this.pendingDialog) return `dialog pending: ${this.pendingDialog.type}: ${this.pendingDialog.message} — use mb dialog accept|dismiss`;
     const ttl = opts.cacheMs ?? snapshotCacheMs();
-    const verify = !opts.full && !opts.selector && !opts.rootRef && !opts.viewportOnly && (ttl > 0 || opts.diff || opts.json);
+    const verify = !opts.full && !opts.selector && !opts.rootRef && !opts.viewportOnly && !opts.focus && !opts.budget && (ttl > 0 || opts.diff || opts.json);
     const sig = JSON.stringify([!!opts.interactive, opts.maxText ?? 80, opts.maxLines ?? DEFAULT_MAX_LINES, opts.compact ?? null, opts.maxInline ?? null, opts.maxProse ?? null, !!opts.viewportOnly, opts.selector ?? null, opts.rootRef ?? null]);
     let preVersion: string | undefined;
     if (verify && !this.dialogs.length) {
@@ -881,7 +882,11 @@ export class Browser {
       }
     }
     if (opts.json) return JSON.stringify({ kind: "full", revision: rev, tree: res.text });
-    return head + res.text;
+    const fullOut = head + res.text;
+    if (opts.focus || opts.budget) {
+      return rankSnapshotLines(fullOut, { focus: opts.focus, budgetTokens: opts.budget, priority: opts.priority }).text;
+    }
+    return fullOut;
   }
 
   /** Current tab's bounded AX SnapshotIndex stats (#19). */

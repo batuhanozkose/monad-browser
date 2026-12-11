@@ -105,13 +105,16 @@ export const COMMANDS: Record<string, Cmd> = {
     },
   },
   snapshot: {
-    usage: "snapshot [-i] [-d] [--full] [--json] [--viewport] [--selector CSS] [--root @ref] [--max-lines N] [--max-text N] [--cache] [--cache-ms N]   accessibility snapshot with @refs (-i: interactive only, -d: only what changed, --viewport: visible screen only, --selector/--root: subtree)",
+    usage: "snapshot [-i] [-d] [--full] [--json] [--viewport] [--selector CSS] [--root @ref] [--focus TEXT] [--budget TOKENS] [--priority interactive|content] [--max-lines N] [--max-text N] [--cache] [--cache-ms N]   accessibility snapshot with @refs (-i: interactive only, -d: only what changed, --viewport: visible screen only, --selector/--root: subtree, --focus/--budget: ranked under token budget)",
     async run(ctx, _a, flags) {
       return ctx.browser.snapshot({
         interactive: !!flags.interactive, diff: !!flags.diff, full: !!flags.full, json: !!flags.json,
         viewportOnly: !!flags.viewport || !!flags["viewport-only"],
         selector: typeof flags.selector === "string" ? flags.selector : undefined,
         rootRef: typeof flags.root === "string" ? flags.root : undefined,
+        focus: typeof flags.focus === "string" ? flags.focus : undefined,
+        budget: flags.budget !== undefined ? num(flags.budget, 800) : undefined,
+        priority: flags.priority === "content" ? "content" : flags.priority === "interactive" ? "interactive" : undefined,
         hints: flags["no-hints"] ? false : true,
         maxLines: num(flags["max-lines"], DEFAULT_MAX_LINES), maxText: num(flags["max-text"], 80),
         cacheMs: flags.cache || flags["cache-ms"] !== undefined ? num(flags["cache-ms"], 500) : undefined,
