@@ -30,8 +30,8 @@ export class SnapshotIndex {
   private readonly maxDirtyRoots: number;
 
   constructor(opts: { maxNodes?: number; maxDirtyRoots?: number } = {}) {
-    this.maxNodes = opts.maxNodes ?? 50_000;
-    this.maxDirtyRoots = opts.maxDirtyRoots ?? 64;
+    this.maxNodes = Math.max(1, Math.floor(opts.maxNodes ?? 50_000));
+    this.maxDirtyRoots = Math.max(1, Math.floor(opts.maxDirtyRoots ?? 64));
   }
 
   /** Clear all state on navigation, OOPIF detach, or epoch change. */
@@ -69,6 +69,7 @@ export class SnapshotIndex {
     const nodeId = typeof idOrBackend === "number" ? this.backendToNodeId.get(idOrBackend) : idOrBackend;
     if (!nodeId || !this.nodes.has(nodeId)) {
       this.fullDirty = true;
+      this.dirtyRoots.clear();
       return;
     }
     this.dirtyRoots.add(nodeId);
@@ -78,14 +79,16 @@ export class SnapshotIndex {
     }
   }
 
-  /** Coalesce dirty roots by dropping any dirty node that already has a dirty ancestor. */
+  /** Coalesce dirty roots by dropping any dirty node that already has a dirty ancestor (cycle-safe). */
   coalescedDirtyRoots(): string[] {
     if (this.fullDirty) return [];
     const out: string[] = [];
     for (const id of this.dirtyRoots) {
+      const seen = new Set<string>([id]);
       let cur = this.parentById.get(id);
       let covered = false;
-      while (cur) {
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
         if (this.dirtyRoots.has(cur)) { covered = true; break; }
         cur = this.parentById.get(cur);
       }
@@ -94,29 +97,64 @@ export class SnapshotIndex {
     return out;
   }
 
-  /** Patch a single dirty subtree in place; returns false if full rebuild is required. */
+  /** Collect all nodeIds reachable from rootId iteratively (cycle-safe). */
+  private collectSubtreeIds(rootId: string): Set<string> {
+    const ids = new Set<string>();
+    const stack = [rootId];
+    while (stack.length) {
+      const id = stack.pop()!;
+      if (ids.has(id)) continue;
+      ids.add(id);
+      const node = this.nodes.get(id);
+      if (node?.childIds) {
+        for (const cid of node.childIds) {
+          if (!ids.has(cid)) stack.push(cid);
+        }
+      }
+    }
+    return ids;
+  }
+
+  /** Patch a single dirty subtree in place; validates replacement shape, net capacity, and clears obsolete mappings. */
   patchSubtree(epoch: number, rootId: string, updatedNodes: IndexedAXNode[]): boolean {
     if (this.fullDirty || epoch !== this.epoch || !this.nodes.has(rootId)) return false;
-    if (this.nodes.size + updatedNodes.length > this.maxNodes) {
+    // Validate replacement contains the root itself; otherwise escalate to full rebuild without mutating.
+    if (!updatedNodes.some((n) => n.nodeId === rootId)) {
       this.fullDirty = true;
+      this.dirtyRoots.clear();
       return false;
     }
-    // Remove old descendants of rootId
-    const removeSubtree = (id: string) => {
-      const existing = this.nodes.get(id);
-      if (!existing) return;
-      for (const cid of existing.childIds ?? []) removeSubtree(cid);
-      if (id !== rootId) {
-        if (existing.backendDOMNodeId !== undefined) this.backendToNodeId.delete(existing.backendDOMNodeId);
-        this.parentById.delete(id);
-        this.dirtyRoots.delete(id);
-        this.nodes.delete(id);
-      }
-    };
-    removeSubtree(rootId);
+
+    const oldIds = this.collectSubtreeIds(rootId);
+    // Compute net node count after replacing oldIds with updatedNodes.
+    const uniqueNew = new Set<string>();
+    for (const n of updatedNodes) uniqueNew.add(n.nodeId);
+    const netCount = this.nodes.size - oldIds.size + uniqueNew.size;
+    if (netCount > this.maxNodes) {
+      this.fullDirty = true;
+      this.dirtyRoots.clear();
+      return false;
+    }
 
     const oldParent = this.parentById.get(rootId);
+
+    // Clear all obsolete nodes and backendDOMNodeId mappings (including rootId's old backendDOMNodeId).
+    for (const id of oldIds) {
+      const existing = this.nodes.get(id);
+      if (existing?.backendDOMNodeId !== undefined && this.backendToNodeId.get(existing.backendDOMNodeId) === id) {
+        this.backendToNodeId.delete(existing.backendDOMNodeId);
+      }
+      this.parentById.delete(id);
+      this.dirtyRoots.delete(id);
+      this.nodes.delete(id);
+    }
+
+    // Insert replacement subtree and clear any stale backend mapping on overwritten IDs.
     for (const n of updatedNodes) {
+      const prev = this.nodes.get(n.nodeId);
+      if (prev?.backendDOMNodeId !== undefined && this.backendToNodeId.get(prev.backendDOMNodeId) === n.nodeId) {
+        this.backendToNodeId.delete(prev.backendDOMNodeId);
+      }
       this.nodes.set(n.nodeId, n);
       if (n.backendDOMNodeId !== undefined) this.backendToNodeId.set(n.backendDOMNodeId, n.nodeId);
       if (n.nodeId === rootId && oldParent) this.parentById.set(rootId, oldParent);

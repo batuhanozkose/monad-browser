@@ -1,6 +1,7 @@
 // Compact page snapshot: Accessibility tree merged with DOMSnapshot layout/cursor data.
 // Interactive nodes get stable `@N` refs (stable per backend DOM node for the life of the tab).
 import type { CDP } from "./cdp.js";
+import type { SnapshotIndex } from "./snapshot-index.js";
 
 export const INTERACTIVE_ROLES = new Set([
   "button", "link", "textbox", "searchbox", "combobox", "checkbox", "radio", "switch", "slider",
@@ -65,6 +66,8 @@ export type SnapshotOptions = {
   viewportSize?: { width: number; height: number };
   roots?: Set<number>;
   docEpoch?: number;
+  /** Optional per-tab accessibility index populated from the captured AX tree (#19). */
+  axIndex?: SnapshotIndex;
   hints?: boolean;
 };
 
@@ -440,6 +443,18 @@ export async function takeSnapshot(
   }
   const maxText = opts.maxText ?? 80;
   const { main, frames } = await loadDocs(cdp, sessionId, oopifs, opts.viewportSize);
+  if (opts.axIndex) {
+    opts.axIndex.ingestFull(opts.docEpoch ?? 0, main.nodes.map((n) => ({
+      nodeId: n.nodeId,
+      backendDOMNodeId: n.backendDOMNodeId,
+      parentId: n.parentId,
+      childIds: n.childIds,
+      role: n.role?.value,
+      name: n.name?.value === undefined ? undefined : String(n.name.value),
+      value: n.value?.value === undefined ? undefined : String(n.value.value),
+      ignored: n.ignored,
+    })));
+  }
   let { byId, dom, sid: curSid, owner: curOwner } = main;
   const root = main.nodes.find((n) => !n.parentId) ?? main.nodes[0];
   const lines: string[] = [];

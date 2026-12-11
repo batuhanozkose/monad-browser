@@ -7,6 +7,7 @@ import { launchChrome, resolveCdpEndpoint, cleanupProfile, killChrome, type Laun
 import { renderDiff, treeChange, matchGlob, type TreeChange } from "./diff.js";
 import { ActionError } from "./errors.js";
 import { takeSnapshot, newRefTable, elKey, DEFAULT_MAX_LINES, type El, type RefTable, type SnapshotOptions } from "./snapshot.js";
+import { SnapshotIndex, type SnapshotIndexStats } from "./snapshot-index.js";
 import { modifierBit, modifierKeyName, resolveKey } from "./keys.js";
 import { VERSION } from "./version.js";
 
@@ -91,6 +92,7 @@ type Tab = {
   routes: Route[];
   fetchEnabled: boolean; // Fetch domain is enabled only while block types, routes, or domain allowlist exist
   cache?: { at: number; version: string; sig: string; text: string };
+  axIndex: SnapshotIndex;
   unsubs: (() => void)[];
   waiters: Set<() => void>;
   userOwned?: boolean;
@@ -410,7 +412,7 @@ export class Browser {
     const tab: Tab = {
       targetId, sessionId, refs: newRefTable(), inflight: new Map(), lastNet: Date.now(), url: "", title: "",
       navAt: 0, loadAt: 0, fullLoadAt: 0, docEpoch: 1, oopifs: new Map(), rev: 0, requests: new Map(), routes: [],
-      fetchEnabled: false, unsubs: [], waiters: new Set(), userOwned, lifecycleState: "live", viewport: vp,
+      fetchEnabled: false, axIndex: new SnapshotIndex(), unsubs: [], waiters: new Set(), userOwned, lifecycleState: "live", viewport: vp,
     };
     this.tabs.set(targetId, tab);
     const s = sessionId;
@@ -460,6 +462,7 @@ export class Browser {
         tab.refs = newRefTable();
         tab.last = undefined;
         tab.cache = undefined;
+        tab.axIndex.reset(tab.docEpoch);
         void this.applyPendingOriginStorage(tab, p.frame.url);
         this.notifyTab(tab);
       }
@@ -823,6 +826,7 @@ export class Browser {
       roots,
       viewportSize: tab.viewport,
       docEpoch: tab.docEpoch,
+      axIndex: tab.axIndex,
     };
     const [res, { url, title, webmcp }] = await Promise.all([
       takeSnapshot(this.cdp, tab.sessionId, tab.refs, snapOpts, tab.oopifs),
@@ -871,6 +875,11 @@ export class Browser {
     }
     if (opts.json) return JSON.stringify({ kind: "full", revision: rev, tree: res.text });
     return head + res.text;
+  }
+
+  /** Current tab's bounded AX SnapshotIndex stats (#19). */
+  snapshotIndexStats(): SnapshotIndexStats {
+    return this.tab().axIndex.stats();
   }
 
   /** Raw snapshot text with no header or diff bookkeeping (used by `diff url` and baseline diffs). */
