@@ -50,3 +50,77 @@ test("recoverLocator: blocks benign->destructive match, conflicting labels, loca
   assert.equal(ok.recovered, true);
   assert.equal(ok.candidate?.selector, "button.new-class-1");
 });
+
+
+test("runSavedFlow replay never retries post-dispatch timeout, but recovers pre-dispatch not_found (#26)", async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { runSavedFlow } = await import("../dist/flow.js");
+
+  const dir = mkdtempSync(join(tmpdir(), "mb-flow-rec-"));
+  const oldHome = process.env.MONAD_HOME;
+  process.env.MONAD_HOME = dir;
+  try {
+    mkdirSync(join(dir, "flows"), { recursive: true });
+    const flowDoc = {
+      version: 1,
+      name: "export-flow",
+      origin: "https://app.example",
+      host: "app.example",
+      params: [],
+      preferredTier: "replay",
+      verified: true,
+      steps: [{
+        argv: ["click", ".old-btn"],
+        fingerprint: { role: "button", label: "Export CSV", testId: "export-btn" },
+      }],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    writeFileSync(join(dir, "flows", "export-flow.json"), JSON.stringify(flowDoc));
+
+    // 1. Post-dispatch timeout after side effect MUST NOT trigger recovery/second invocation
+    let timeoutCalls = 0;
+    await assert.rejects(
+      () => runSavedFlow({
+        name: "export-flow",
+        replayCommand: async () => {
+          timeoutCalls++;
+          throw new Error("navigation timeout after click");
+        },
+        collectCandidates: async () => ({
+          origin: "https://app.example",
+          candidates: [{ selector: ".new-btn", role: "button", label: "Export CSV", testId: "export-btn" }],
+        }),
+      }),
+      /failed across all tiers/,
+    );
+    assert.equal(timeoutCalls, 1, "post-dispatch timeout must NOT be retried");
+
+    // 2. Pre-dispatch not_found lookup failure recovers cleanly via healed selector
+    const seenArgvs = [];
+    const ok = await runSavedFlow({
+      name: "export-flow",
+      replayCommand: async (argv) => {
+        seenArgvs.push(argv);
+        if (argv[1] === ".old-btn") {
+          const err = new Error("matched nothing: .old-btn");
+          err.code = "not_found";
+          throw err;
+        }
+        return "ok clicked .new-btn";
+      },
+      collectCandidates: async () => ({
+        origin: "https://app.example",
+        candidates: [{ selector: ".new-btn", role: "button", label: "Export CSV", testId: "export-btn" }],
+      }),
+    });
+    assert.equal(ok.tier, "replay");
+    assert.equal(seenArgvs.length, 2);
+    assert.deepEqual(seenArgvs[1], ["click", ".new-btn"]);
+  } finally {
+    if (oldHome === undefined) delete process.env.MONAD_HOME;
+    else process.env.MONAD_HOME = oldHome;
+  }
+});

@@ -52,6 +52,15 @@ export type SavedFlow = {
   updatedAt: string;
 };
 
+const RECOVERABLE_LOCATOR_COMMANDS = new Set(["click", "fill", "hover", "check", "uncheck", "select", "focus"]);
+
+function isPreDispatchLocatorError(err: unknown): boolean {
+  const code = (err as any)?.code;
+  if (code === "not_found" || code === "stale_ref") return true;
+  const msg = String((err as any)?.message ?? err ?? "");
+  return /\b(not_found|stale_ref|unknown ref|matched nothing|no element found)\b/i.test(msg);
+}
+
 const SENSITIVE_HEADERS = new Set([
   "cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token", "x-csrf-token", "x-xsrf-token",
 ]);
@@ -435,8 +444,15 @@ export async function runSavedFlow(opts: {
           try {
             lastOut = await opts.replayCommand(argv);
           } catch (stepErr) {
-            // Opt-in conservative recovery when original UI locator fails and a fingerprint was recorded.
-            if (s.fingerprint && opts.collectCandidates && argv.length >= 2) {
+            // Opt-in conservative recovery ONLY for known locator commands AND proven pre-dispatch lookup failures
+            // (never replay after post-dispatch timeouts or navigation errors).
+            if (
+              s.fingerprint &&
+              opts.collectCandidates &&
+              argv.length >= 2 &&
+              RECOVERABLE_LOCATOR_COMMANDS.has(argv[0]) &&
+              isPreDispatchLocatorError(stepErr)
+            ) {
               const ctx = await opts.collectCandidates();
               const rec = recoverLocator(s.fingerprint, ctx.candidates, {
                 expectedOrigin: flow.origin,
