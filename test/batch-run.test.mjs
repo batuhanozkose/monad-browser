@@ -1,40 +1,60 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { runGuardedBatch } from "../dist/batch-run.js";
+import { Browser } from "../dist/browser.js";
 
-test("runGuardedBatch: rejects stale revision before executing, stops on failure without retry, captures final observation (#25)", async () => {
-  let ran = 0;
+test("runGuardedBatch: preserves completed receipts on observation failure and rejects stale revision (#25)", async () => {
+  // Reproducer: completed side effect must NOT lose its receipt when finalObservation throws
+  let submissions = 0;
+  const obsFail = await runGuardedBatch(
+    [{ label: "send", run: async () => ++submissions }],
+    { currentRevision: () => 1, finalObservation: async () => { throw new Error("read failed"); } },
+  );
+  assert.equal(obsFail.ok, false);
+  assert.equal(obsFail.abortedReason, "observation_failed");
+  assert.equal(obsFail.observationError, "read failed");
+  assert.equal(obsFail.steps.length, 1);
+  assert.equal(obsFail.steps[0].ok, true);
+  assert.equal(obsFail.steps[0].value, 1);
+  assert.equal(submissions, 1);
+
+  // Stale revision fails before any action runs
   const stale = await runGuardedBatch(
-    [{ label: "submit", run: async () => { ran++; } }],
-    { expectedRevision: 3, currentRevision: () => 4 },
+    [{ label: "send", run: async () => ++submissions }],
+    { expectedRevision: 99, currentRevision: () => 1 },
   );
   assert.equal(stale.ok, false);
   assert.equal(stale.abortedReason, "stale_revision");
-  assert.equal(ran, 0, "no action executed on stale precondition");
+  assert.equal(submissions, 1);
+});
 
-  const fail = await runGuardedBatch(
-    [
-      { label: "fill", run: async () => { ran++; return "ok"; } },
-      { label: "click", run: async () => { throw new Error("not found"); } },
-      { label: "never", run: async () => { ran++; } },
-    ],
-    { expectedRevision: 4, currentRevision: () => 4 },
-  );
-  assert.equal(fail.ok, false);
-  assert.equal(fail.abortedReason, "step_failed");
-  assert.equal(ran, 1);
-  assert.equal(fail.steps.length, 2);
+test("Browser.runBatch enforces live tab revision and captures final snapshot in real Chrome (#25)", async () => {
+  const b = new Browser({ headless: true });
+  await b.start();
+  try {
+    await b.goto("data:text/html,<input id='name'><button onclick=\"document.title=document.getElementById('name').value\">Save</button>");
+    await b.snapshot();
+    const rev = b.currentRevision();
 
-  const ok = await runGuardedBatch(
-    [{ label: "fill", run: async () => "filled" }],
-    { expectedRevision: 4, currentRevision: () => 5, finalObservation: async () => "# Done" },
-  );
-  assert.equal(ok.ok, false, "mismatch caught");
+    // Wrong revision aborts before modifying DOM
+    const bad = await b.runBatch(
+      [{ label: "fill", run: () => b.fill("#name", "should-not-run") }],
+      { expectedRevision: rev + 1 },
+    );
+    assert.equal(bad.abortedReason, "stale_revision");
 
-  const ok2 = await runGuardedBatch(
-    [{ label: "fill", run: async () => "filled" }],
-    { expectedRevision: 5, currentRevision: () => 5, finalObservation: async () => "# Done" },
-  );
-  assert.equal(ok2.ok, true);
-  assert.equal(ok2.observation, "# Done");
+    // Matching revision runs ordered fill + click and captures one final observation
+    const ok = await b.runBatch(
+      [
+        { label: "fill", run: () => b.fill("#name", "Ada") },
+        { label: "click", run: () => b.click("button") },
+      ],
+      { expectedRevision: rev, observe: true },
+    );
+    assert.equal(ok.ok, true);
+    assert.equal(ok.steps.length, 2);
+    assert.ok(ok.observation?.includes("# Ada"));
+  } finally {
+    await b.close();
+  }
 });

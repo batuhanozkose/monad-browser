@@ -12,6 +12,7 @@ import { ObserveHub, type ObserveEvent } from "./observe.js";
 import { ContextPool, type ContextPoolStats } from "./context-pool.js";
 import { buildQueryExpression, parseFieldSpec, type QueryFieldSpec, type QueryOptions } from "./query.js";
 import { rankSnapshotLines } from "./snapshot-rank.js";
+import { runGuardedBatch, type GuardedStep, type GuardedBatchResult } from "./batch-run.js";
 import { modifierBit, modifierKeyName, resolveKey } from "./keys.js";
 import { VERSION } from "./version.js";
 
@@ -274,6 +275,7 @@ export class Browser {
   cdpUrl() { return this.chrome?.wsUrl ?? this.opts.cdpEndpoint ?? ""; }
   contextPoolStats(): ContextPoolStats | undefined { return this.contextPool?.stats(); }
   lastSnapshotMeta() { const last = this.tab().last; return last ? { lines: last.lines, key: last.key, rev: last.rev } : undefined; }
+  currentRevision() { return this.tab().rev; }
   currentTabSessionId() { return this.tab().sessionId; }
   currentTabId() { return this.tab().targetId; }
 
@@ -892,6 +894,20 @@ export class Browser {
   /** Current tab's bounded AX SnapshotIndex stats (#19). */
   snapshotIndexStats(): SnapshotIndexStats {
     return this.tab().axIndex.stats();
+  }
+
+  /** Execute a revision-guarded batch of steps with optional single final snapshot (#25). */
+  async runBatch(
+    steps: GuardedStep[],
+    opts: { expectedRevision?: number; observe?: boolean; timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<GuardedBatchResult> {
+    return runGuardedBatch(steps, {
+      expectedRevision: opts.expectedRevision,
+      currentRevision: () => this.tab().rev,
+      finalObservation: opts.observe ? () => this.snapshot() : undefined,
+      timeoutMs: opts.timeoutMs,
+      signal: opts.signal,
+    });
   }
 
   /** Extract structured fields in a single browser round trip (#23). */

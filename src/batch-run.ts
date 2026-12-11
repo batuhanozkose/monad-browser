@@ -1,5 +1,6 @@
 // Revision-guarded action batches with step timings and one final observation (#25).
-// Stops immediately on precondition mismatch or step failure; never retries side effects.
+// Stops immediately on precondition mismatch, timeout, abort, or step failure;
+// never retries side effects and always returns completed step receipts even if finalObservation fails.
 
 export type GuardedStep = {
   label: string;
@@ -17,12 +18,13 @@ export type GuardedStepResult = {
 
 export type GuardedBatchResult = {
   ok: boolean;
-  abortedReason?: "stale_revision" | "step_failed";
+  abortedReason?: "stale_revision" | "step_failed" | "observation_failed" | "aborted" | "timeout";
   expectedRevision?: number;
   actualRevision: number;
   steps: GuardedStepResult[];
   totalMs: number;
   observation?: string;
+  observationError?: string;
 };
 
 export async function runGuardedBatch(
@@ -31,9 +33,12 @@ export async function runGuardedBatch(
     expectedRevision?: number;
     currentRevision: () => number;
     finalObservation?: () => Promise<string>;
+    signal?: AbortSignal;
+    timeoutMs?: number;
   },
 ): Promise<GuardedBatchResult> {
   const t0 = performance.now();
+  const deadline = opts.timeoutMs !== undefined ? t0 + Math.max(1, opts.timeoutMs) : undefined;
   const actualRevision = opts.currentRevision();
   if (opts.expectedRevision !== undefined && actualRevision !== opts.expectedRevision) {
     return {
@@ -48,6 +53,26 @@ export async function runGuardedBatch(
 
   const results: GuardedStepResult[] = [];
   for (let i = 0; i < steps.length; i++) {
+    if (opts.signal?.aborted) {
+      return {
+        ok: false,
+        abortedReason: "aborted",
+        expectedRevision: opts.expectedRevision,
+        actualRevision: opts.currentRevision(),
+        steps: results,
+        totalMs: performance.now() - t0,
+      };
+    }
+    if (deadline !== undefined && performance.now() > deadline) {
+      return {
+        ok: false,
+        abortedReason: "timeout",
+        expectedRevision: opts.expectedRevision,
+        actualRevision: opts.currentRevision(),
+        steps: results,
+        totalMs: performance.now() - t0,
+      };
+    }
     const step = steps[i];
     const st = performance.now();
     try {
@@ -66,13 +91,36 @@ export async function runGuardedBatch(
     }
   }
 
-  const observation = opts.finalObservation ? await opts.finalObservation() : undefined;
+  if (opts.finalObservation) {
+    try {
+      const observation = await opts.finalObservation();
+      return {
+        ok: true,
+        expectedRevision: opts.expectedRevision,
+        actualRevision: opts.currentRevision(),
+        steps: results,
+        totalMs: performance.now() - t0,
+        observation,
+      };
+    } catch (e: any) {
+      // Preserve completed step receipts so callers never blindly retry an already-submitted side effect.
+      return {
+        ok: false,
+        abortedReason: "observation_failed",
+        expectedRevision: opts.expectedRevision,
+        actualRevision: opts.currentRevision(),
+        steps: results,
+        totalMs: performance.now() - t0,
+        observationError: e?.message ?? String(e),
+      };
+    }
+  }
+
   return {
     ok: true,
     expectedRevision: opts.expectedRevision,
     actualRevision: opts.currentRevision(),
     steps: results,
     totalMs: performance.now() - t0,
-    observation,
   };
 }
