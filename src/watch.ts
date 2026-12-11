@@ -1214,27 +1214,30 @@ async function fetchWatchDetailed(w: Watch, opts: WatchCheckOptions = {}): Promi
         let apiValidatedAt = w.apiValidatedAt;
         let apiDemoted = false;
         if (candidateApiValue !== undefined) {
+          // If the endpoint URL changed during render, discard prior evidence and start from 0.
+          const sameEndpoint = !r.networkUrl || r.networkUrl === w.discoveredApiUrl;
           const check = validateApiPromotion(val, candidateApiValue, w.discoveredApiMethod ?? "GET");
-          if (check.promoted) {
-            apiPromotionMatches += 1;
+          if (check.promoted && sameEndpoint) {
+            apiPromotionMatches = Math.min(API_PROMOTION_REQUIRED, (w.apiPromotionMatches ?? 0) + 1);
             apiValidatedAt = now;
-            if (!fallbackReason) fallbackReason = isPromoted ? "revalidated" : "promotion-pending";
+            if (!fallbackReason) fallbackReason = isPromoted ? "revalidated" : (apiPromotionMatches >= API_PROMOTION_REQUIRED ? "promoted" : "promotion-pending");
           } else {
             apiDemoted = true;
             apiPromotionMatches = 0;
             apiValidatedAt = undefined;
-            fallbackReason = check.reason ?? "value-drift";
+            fallbackReason = !sameEndpoint ? "endpoint-changed" : (check.reason ?? "value-drift");
           }
         } else if ((candidateApiFailed || !w.discoveredApiUrl) && r.networkUrl && (!r.networkMethod || r.networkMethod.toUpperCase() === "GET") && !w.script) {
-          // Verify newly discovered or refreshed GET endpoint with a real HTTP parity probe before promoting.
+          // Newly discovered or refreshed GET endpoint: count AT MOST 1 match on this check (never skip straight to 2).
           try {
             const probeHeaders = { ...(r.networkHeaders ?? loadWatchApiHeaders(w.name)), ...attachCookie(r.networkUrl) };
             const probe = await fetchBody(r.networkUrl, "application/json, text/plain;q=0.8, */*;q=0.5", { headers: probeHeaders });
             const probeVal = w.extract.path ? truncateBytes(extractJson(probe.body, w.extract.path), MAX_VALUE_BYTES) : normalizeValue(probe.body);
             const check = validateApiPromotion(val, probeVal, r.networkMethod ?? "GET");
             if (check.promoted) {
-              apiPromotionMatches = API_PROMOTION_REQUIRED;
+              apiPromotionMatches = 1;
               apiValidatedAt = now;
+              if (!fallbackReason) fallbackReason = "promotion-pending";
             } else {
               apiDemoted = true;
               apiPromotionMatches = 0;
@@ -1869,7 +1872,13 @@ export async function editWatch(name: string, patch: EditWatchPatch): Promise<Wa
     if (!w) throw new Error(`no watcher named ${name}`);
     if (patch.every !== undefined) w.everySeconds = Math.round(parseDuration(patch.every) / 1000);
     if (patch.condition !== undefined) w.condition = parseCondition(patch.condition);
-    if (patch.extract !== undefined) w.extract = parseExtract(patch.extract, w.kind, patch.threshold);
+    if (patch.extract !== undefined) {
+      w.extract = parseExtract(patch.extract, w.kind, patch.threshold);
+      w.discoveredApiUrl = undefined;
+      w.discoveredApiMethod = undefined;
+      w.apiPromotionMatches = 0;
+      w.apiValidatedAt = undefined;
+    }
     else if (patch.threshold !== undefined && w.extract.mode === "visual") w.extract.threshold = patch.threshold;
     if (patch.render !== undefined) w.render = patch.render;
     if (patch.blockResources !== undefined) w.blockResources = patch.blockResources === false ? false : undefined;

@@ -725,3 +725,59 @@ test("checkWatch first discovery performs real HTTP parity probe and blocks fals
     await new Promise((r) => srv.close(r));
   }
 });
+
+
+test("checkWatch counts strictly 1 parity match per independent check: match then mismatch never false-fires (#20)", async () => {
+  const { createServer } = await import("node:http");
+  const { checkWatch } = await import("../dist/watch.js");
+  let httpCalls = 0;
+  const srv = createServer((_req, res) => {
+    httpCalls++;
+    res.writeHead(200, { "content-type": "application/json" });
+    // Exact review reproducer: 1st HTTP request matches (10), 2nd+ returns 999
+    res.end(httpCalls === 1 ? '{"price":10}' : '{"price":999}');
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const { port } = srv.address();
+  const apiUrl = `http://127.0.0.1:${port}/api/price`;
+  try {
+    const w0 = {
+      name: "strict-parity", kind: "page", source: `http://127.0.0.1:${port}/page`,
+      extract: { mode: "network", path: "price", networkPattern: "/api/price" },
+      condition: { op: "changed" }, everySeconds: 60, render: false, notify: false,
+      cwd: ".", enabled: true, createdAt: 0, updatedAt: 0, nextCheckAt: 0,
+      lastValue: "10", lastHash: hashValue("10"), consecutiveErrors: 0, totalFires: 0, events: [],
+    };
+    let renders = 0;
+    const renderContext = async () => {
+      renders++;
+      return { ok: true, finalUrl: w0.source, status: 200, networkUrl: apiUrl, networkMethod: "GET", networkBody: '{"price":10}' };
+    };
+
+    // Check 1: discovery + 1st probe matches -> MUST record exactly 1 match (pending), NOT 2
+    const o1 = await checkWatch(w0, { renderContext, now: 1000 });
+    assert.equal(o1.tier, "render");
+    assert.equal(o1.apiPromotionMatches, 1, "single probe must grant at most 1 match");
+    assert.equal(o1.fired, false);
+    assert.equal(renders, 1);
+
+    // Check 2: still pending -> runs render + 2nd HTTP probe (999 vs 10) -> demotes with value-drift, NEVER fires
+    const w1 = {
+      ...w0,
+      discoveredApiUrl: o1.discoveredApiUrl,
+      discoveredApiMethod: o1.discoveredApiMethod,
+      apiPromotionMatches: o1.apiPromotionMatches,
+      apiValidatedAt: o1.apiValidatedAt,
+    };
+    const o2 = await checkWatch(w1, { renderContext, now: 2000 });
+    assert.equal(o2.tier, "render");
+    assert.equal(o2.next, "10");
+    assert.equal(o2.fired, false, "mismatched 2nd check must never fire");
+    assert.equal(o2.apiDemoted, true);
+    assert.equal(o2.apiPromotionMatches, 0);
+    assert.equal(o2.fallbackReason, "value-drift");
+    assert.equal(renders, 2);
+  } finally {
+    await new Promise((r) => srv.close(r));
+  }
+});

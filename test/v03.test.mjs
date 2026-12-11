@@ -434,6 +434,8 @@ test("Encrypted Auth Vault + Watch 2.0 authenticated dashboard (ETag/304, API Ti
   const wAfterAdd = JSON.parse(mb("watch", "list", "--json")).watches.find((w) => w.name === "rev-api");
   assert.equal(wAfterAdd.lastValue, "1000");
   assert.match(wAfterAdd.discoveredApiUrl, /\/api\/metrics$/);
+  // Second independent parity check confirms API promotion (2/2 matches before direct-only Tier 2 replay, #20)
+  mb("watch", "check", "rev-api", "--json");
 
   // Bump revenue by 25% -> Tier 2 direct HTTP detects it, fires delta > 10%, passes MB_WATCH_* env & stdin JSON + JSON webhook!
   await ctrl({ revenue: 1250, etag: '"rev-2"', __clearWebhooks: true });
@@ -693,6 +695,8 @@ test("Issue #8: idle Chrome sleep, encrypted Tier 2 Bearer SPA fast-path, resour
   const encAuthFile = join(home, "watch-cache", "spa-bearer.auth.enc.json");
   assert.equal(existsSync(encAuthFile), true);
   assert.doesNotMatch(readFileSync(encAuthFile, "utf8"), /spa-secret-tok-1/);
+  // Second independent parity check completes promotion to Tier 2 direct HTTP (#20)
+  mb("watch", "check", "spa-bearer", "--json");
 
   // Bump API value -> Tier 2 direct HTTP succeeds WITHOUT Chrome even though --render was set!
   await ctrl({ bearerValue: 99 });
@@ -708,6 +712,8 @@ test("Issue #8: idle Chrome sleep, encrypted Tier 2 Bearer SPA fast-path, resour
   assert.equal(refreshed.fired.length, 1);
   assert.equal(refreshed.fired[0].tier, "render");
   assert.equal(refreshed.fired[0].next, "150");
+  // Confirm refreshed token parity on a second independent check before direct Tier 2 replay (#20)
+  mb("watch", "check", "spa-bearer", "--json");
 
   // Next check uses the freshly captured encrypted Bearer token over Tier 2 api-http again!
   await ctrl({ bearerValue: 200 });
