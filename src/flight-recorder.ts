@@ -19,7 +19,7 @@ export type FlightEvent = {
   ok?: boolean;
 };
 
-const SENSITIVE_PARAM_RE = /^(token|access_token|refresh_token|id_token|auth|api_?key|key|secret|password|passwd|session|sid|sig|signature|code|cookie|jwt)$/i;
+const SENSITIVE_PARAM_RE = /^(token|access[-_]?token|refresh[-_]?token|id[-_]?token|auth([-_]?token)?|x[-_]?api[-_]?key|api[-_]?key|key|secret|password|passwd|session([-_]?id)?|sid|sig|signature|code|cookie|jwt)$/i;
 
 /** Strip URL fragments, credentials, and sensitive query parameter values before persistence. */
 export function redactFlightUrl(rawUrl: string, maxLen = 512): string {

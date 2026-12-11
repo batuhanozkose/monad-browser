@@ -873,7 +873,7 @@ export class Browser {
     const prev = !opts.full && tab.last?.key === key ? tab.last : undefined;
     const rev = ++tab.rev;
     tab.last = { key, lines, rev };
-    if (this.flightRecorder) {
+    if (this.traceActive && this.flightRecorder) {
       this.flightRecorder.record({
         commandId: `snap-${rev}`,
         revision: rev,
@@ -2574,21 +2574,29 @@ export class Browser {
 
   async traceStop(path: string) {
     if (!this.traceActive) throw new Error("no trace is running");
-    const done = this.cdp.waitFor("Tracing.tracingComplete", { timeoutMs: 30_000 });
-    await this.send("Tracing.end");
-    const { stream } = await done;
     this.traceActive = false;
-    this.flightRecorder?.record({ commandId: "trace-stop", revision: this.tab().rev, kind: "action", summary: `trace saved`, url: this.tab().url, ok: true });
-    if (!stream) throw new Error("Chrome did not return a trace stream");
-    const chunks: Buffer[] = [];
-    while (true) {
-      const r: any = await this.send("IO.read", { handle: stream, size: 1 << 20 });
-      chunks.push(Buffer.from(r.data, r.base64Encoded ? "base64" : "utf8"));
-      if (r.eof) break;
+    try {
+      const done = this.cdp.waitFor("Tracing.tracingComplete", { timeoutMs: 30_000 });
+      await this.send("Tracing.end");
+      const { stream } = await done;
+      if (!stream) throw new Error("Chrome did not return a trace stream");
+      const chunks: Buffer[] = [];
+      while (true) {
+        const r: any = await this.send("IO.read", { handle: stream, size: 1 << 20 });
+        chunks.push(Buffer.from(r.data, r.base64Encoded ? "base64" : "utf8"));
+        if (r.eof) break;
+      }
+      await this.send("IO.close", { handle: stream }).catch(() => {});
+      writeFileSync(path, Buffer.concat(chunks));
+      this.flightRecorder?.record({ commandId: "trace-stop", revision: this.tab().rev, kind: "action", summary: "trace saved", url: this.tab().url, ok: true });
+      if (this.flightRecorder) {
+        writeFileSync(`${path}.flight.jsonl`, this.flightRecorder.exportJsonl(), { mode: 0o600 });
+      }
+      return path;
+    } catch (e: any) {
+      this.flightRecorder?.record({ commandId: "trace-stop", revision: this.tab().rev, kind: "action", summary: `trace stop error: ${e?.message ?? e}`, url: this.tab().url, ok: false });
+      throw e;
     }
-    await this.send("IO.close", { handle: stream }).catch(() => {});
-    writeFileSync(path, Buffer.concat(chunks));
-    return path;
   }
 
   // ---- dialogs ----------------------------------------------------------
