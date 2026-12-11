@@ -27,4 +27,5 @@ export { ContextPool, type ContextPoolOptions, type ContextPoolStats } from "./c
 export { parseFieldSpec, buildQueryExpression, type QueryFieldSpec, type QueryOptions } from "./query.js";
 export { rankSnapshotLines, type RankSnapshotOptions, type RankedSnapshotResult } from "./snapshot-rank.js";
 export { runGuardedBatch, type GuardedStep, type GuardedStepResult, type GuardedBatchResult } from "./batch-run.js";
+export { recoverLocator, isDestructiveFingerprint, type LocatorFingerprint, type LocatorCandidate, type RecoveryResult } from "./locator-recovery.js";
 export { VERSION } from "./version.js";
