@@ -357,7 +357,9 @@ width for tests or unusual multiplexers. The ASCII set never changes meaning: `o
 | Command | What it does |
 | --- | --- |
 | `open <url> [-s] [-i]` | navigate the current tab (aliases `goto`, `navigate`) |
-| `snapshot [-i] [-d] [--full] [--json] [--max-lines N] [--max-text N] [--cache] [--cache-ms N]` | accessibility snapshot with `@N` refs. Diff and JSON can reuse a verified unchanged tree on simple documents. Stylesheets, frames and author shadow roots force recapture. `--full` always recaptures. |
+| `snapshot [-i] [-d] [--full] [--json] [--focus TEXT] [--budget N] [--profile] [--max-lines N] [--max-text N] [--cache] [--cache-ms N]` | accessibility snapshot with `@N` refs. `--focus`/`--budget` ranks task-relevant lines under a strict token budget; `--profile` collects phase timings. Diff and JSON can reuse a verified unchanged tree on simple documents; `--full` always recaptures. |
+| `query <root> --field name=sel[@attr] [--limit N]` | extract structured JSON records in a single browser round trip (rejects duplicate/special field names) |
+| `observe [--selector CSS] [--count N] [--interval MS] [--timeout MS] [--jsonl]` | emit revisioned, deduplicated DOM change events |
 | `click <target> [--button right] [--count 2] [--new-tab] [-s]` | click, auto-waiting |
 | `fill <target> <text> [--submit] [-s]` | clear and type; `--submit` presses Enter |
 | `type <text> [--into @ref]` · `keyboard type\|inserttext <text>` | insert text / real keystrokes |
@@ -462,6 +464,7 @@ mb watch pause revenue   # pause / resume / edit / history
 mb watch resume revenue
 mb watch history revenue # value timeline from watch-logs/*.jsonl
 mb watch logs            # fired/error/auth-expired/baseline events
+mb watch explain <name>  # explain tier/fallback/backoff/cooldown without running a check
 mb watch remove revenue
 mb watch run --browser-idle 60s --low-memory  # foreground loop for VPS/CI/systemd (idle Chrome sleeps)
 ```
@@ -640,6 +643,7 @@ await browser.close();
 | `MONAD_AUTO_CONNECT` | – | set to `1` to auto-attach to a running Chrome |
 | `MONAD_WATCH_NOTIFY_URL` | – | default webhook URL (`ntfy`, Slack, Discord, Telegram, JSON) or `os` |
 | `MONAD_WATCH_BROWSER_IDLE_MS` | `60000` | close idle Chrome in `watch run` / watch-only daemon after this many ms or a duration (`90000`, `60s`, `5m`; `0` = immediate, `off` = keep warm) |
+| `MONAD_WARM_CONTEXTS` | `0` | opt-in count of prewarmed pristine isolated BrowserContexts for `renderInContext` (`0` = disabled) |
 | `MONAD_WATCH_BLOCK_RESOURCES` | `1` | auto-block images/fonts/media (+ fulfill `network:` stylesheets with empty `200 text/css`) in non-visual watch renders (`0` or per-watcher `--no-block-resources` disables) |
 | `MONAD_WATCH_HISTORY_MAX_BYTES` | `5242880` | max size per `watch-logs/*.jsonl` file before rotation (5 MB) |
 | `MONAD_WATCH_HISTORY_MAX_LINES` | `5000` | max history lines kept per watcher |

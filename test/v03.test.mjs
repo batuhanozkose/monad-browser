@@ -615,13 +615,13 @@ test("Native C11 thin client (36 KB) handles all v0.3 commands, TTY color UI & -
   assert.match(runNative(["auth", "list"]), /dash|no auth profiles/);
 
   // Warm daemon command with FORCE_COLOR=1 returns daemon-rendered semantic ANSI UI!
-  const colored = runNative(["url"], { FORCE_COLOR: "1", NO_COLOR: "" });
+  const colored = runNative(["url"], { FORCE_COLOR: "1", NO_COLOR: "", TERM: "xterm-256color" });
   assert.ok(colored.length > 0);
-  const coloredClick = runNative(["open", `${base}/etag-page`], { FORCE_COLOR: "1", NO_COLOR: "" });
+  const coloredClick = runNative(["open", `${base}/etag-page`], { FORCE_COLOR: "1", NO_COLOR: "", TERM: "xterm-256color" });
   assert.match(coloredClick, /\x1b\[/);
 
   // --json stays byte-clean even under FORCE_COLOR=1!
-  const cleanJson = runNative(["snapshot", "--json"], { FORCE_COLOR: "1", NO_COLOR: "" });
+  const cleanJson = runNative(["snapshot", "--json"], { FORCE_COLOR: "1", NO_COLOR: "", TERM: "xterm-256color" });
   assert.doesNotMatch(cleanJson, /\x1b\[/);
   assert.equal(JSON.parse(cleanJson).kind, "full");
 });

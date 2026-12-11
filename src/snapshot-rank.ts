@@ -83,24 +83,24 @@ export function rankSnapshotLines(text: string, opts: RankSnapshotOptions = {}):
   const mandatoryBuilt = buildOutput(lines, keep);
   const mandatoryOverflow = estimateTokens(mandatoryBuilt.text) > budget;
 
-  // 2. Greedy selection of optional lines, checking exact rendered token count (including markers).
+  // 2. Greedy O(N) selection using running character budget, then exact marker-aware trim.
+  const budgetChars = budget * 4;
   if (!mandatoryOverflow) {
     const candidates = scored
       .filter((x) => !x.mandatory)
       .sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
 
+    let usedChars = mandatoryBuilt.text.length;
     for (const item of candidates) {
+      const addChars = item.line.length + 1;
+      if (usedChars + addChars > budgetChars) continue;
       keep.add(item.idx);
-      const trial = buildOutput(lines, keep);
-      if (estimateTokens(trial.text) <= budget) {
-        pickedOptional.push(item.idx);
-      } else {
-        keep.delete(item.idx);
-      }
+      pickedOptional.push(item.idx);
+      usedChars += addChars;
     }
   }
 
-  // 3. Final output guaranteed <= budget whenever !mandatoryOverflow.
+  // 3. Final output guaranteed <= budget (accounting for exact omission markers) whenever !mandatoryOverflow.
   let built = buildOutput(lines, keep);
   while (!mandatoryOverflow && estimateTokens(built.text) > budget && pickedOptional.length > 0) {
     keep.delete(pickedOptional.pop()!);

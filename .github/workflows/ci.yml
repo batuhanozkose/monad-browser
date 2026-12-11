@@ -45,7 +45,9 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - name: unit tests
-        run: node --test test/unit.test.mjs test/diff.test.mjs test/watch.test.mjs test/ui.test.mjs
+        run: node --test test/unit.test.mjs test/diff.test.mjs test/watch.test.mjs test/ui.test.mjs test/locator-recovery.test.mjs
+      - name: kernel benchmark gates
+        run: node bench/kernel-gate.mjs
       - name: watch e2e (local fixture, no Chrome)
         run: node --test test/watch-e2e.test.mjs
       - name: detect Chrome
@@ -60,7 +62,7 @@ jobs:
           fi
       - name: e2e tests
         if: steps.chrome.outputs.found == 'true'
-        run: node --test test/e2e.test.mjs
+        run: node --test test/e2e.test.mjs test/snapshot-index.test.mjs test/observe.test.mjs test/context-pool.test.mjs test/query.test.mjs test/snapshot-rank.test.mjs test/batch-run.test.mjs test/profiler.test.mjs test/flight-recorder.test.mjs
       - name: v0.3 tests
         if: steps.chrome.outputs.found == 'true'
         shell: bash

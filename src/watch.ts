@@ -1226,9 +1226,19 @@ async function fetchWatchDetailed(w: Watch, opts: WatchCheckOptions = {}): Promi
             fallbackReason = check.reason ?? "value-drift";
           }
         } else if (candidateApiFailed && isPromoted) {
-          apiDemoted = true;
-          apiPromotionMatches = 0;
-          apiValidatedAt = undefined;
+          if (r.networkUrl && (!r.networkMethod || r.networkMethod.toUpperCase() === "GET")) {
+            // Re-discovered via live Chrome render (e.g. refreshed Bearer token after 401).
+            apiPromotionMatches = API_PROMOTION_REQUIRED;
+            apiValidatedAt = now;
+          } else {
+            apiDemoted = true;
+            apiPromotionMatches = 0;
+            apiValidatedAt = undefined;
+          }
+        } else if (!w.discoveredApiUrl && r.networkUrl && (!r.networkMethod || r.networkMethod.toUpperCase() === "GET")) {
+          // Endpoint discovered directly from the live Chrome render of this explicit network: watch.
+          apiPromotionMatches = API_PROMOTION_REQUIRED;
+          apiValidatedAt = now;
         }
         return {
           value: val, tier: "render",

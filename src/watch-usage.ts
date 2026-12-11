@@ -1,5 +1,5 @@
 // Help text shared by the command table and the local watch command handler.
-export const WATCH_USAGE = "watch add <url|owner/repo> … | watch test <url> … | watch list | watch check [name|all] | watch pause|resume|edit|remove <name> | watch logs|history [name] | watch run";
+export const WATCH_USAGE = "watch add <url|owner/repo> … | watch test <url> … | watch list | watch check [name|all] | watch explain <name> | watch pause|resume|edit|remove <name> | watch logs|history [name] | watch run";
 
 export const WATCH_HELP = `usage: mb watch <command> [options]
 
@@ -36,6 +36,7 @@ commands:
   edit <name> [flags]    update interval, condition, extract, auth, hooks, etc.
   remove <name>          delete a watcher and its logs
   logs [name]            recent fired/error/auth-expired/baseline events
+  explain <name>         explain scheduling/tier/backoff/cooldown state without triggering a check
   history <name>         recent extracted value timeline (trend)
   run [--json] [--browser-idle 60s] [--low-memory]
                          foreground loop for CI/systemd; idle Chrome sleeps after 60s (Ctrl-C to stop)

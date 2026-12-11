@@ -71,7 +71,10 @@ element is visible, stable, enabled and not covered; form commands enforce stric
 - Scoped snapshots: \`mb snapshot --viewport\`, \`mb snapshot --selector <css>\`, \`mb snapshot --root @N\`.
 
 ## Other commands
-- \`mb snapshot -i\` interactive only; \`-d\` only changes; \`--full\` resets baseline; \`--viewport\` visible screen only; \`--json\` compact patch.
+- \`mb snapshot -i\` interactive only; \`-d\` only changes; \`--full\` resets baseline; \`--viewport\` visible screen only; \`--focus TEXT --budget N\` ranks task-relevant lines under a token budget; \`--profile\` records engine phase timings; \`--json\` compact patch.
+- \`mb query <root> --field name=sel[@attr] [--limit N]\` extracts structured JSON fields in one browser round trip.
+- \`mb observe [--selector CSS] [--count N] [--jsonl]\` streams deduplicated revisioned DOM changes.
+- \`mb watch explain <name> [--json]\` explains watcher scheduling, tier, fallback reason, and backoff/cooldown without triggering a check.
 - \`mb diff snapshot\` compares with the last snapshot; \`mb diff url <a> <b>\` compares two pages.
 - \`mb screenshot out.png [--full] [--on @ref] [--annotate] [--if-changed] [--threshold 0.02]\` (\`--full --annotate\` works too); \`mb pdf out.pdf\`.
 - \`mb text [target]\` readable text; \`mb eval '<js>'\`; \`mb wait --idle|--url|--fn|--text|--state hidden\`.
