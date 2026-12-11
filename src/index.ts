@@ -26,4 +26,5 @@ export { ObserveHub, formatObserveJsonl, type ObserveEvent, type ObserveSubscrip
 export { ContextPool, type ContextPoolOptions, type ContextPoolStats } from "./context-pool.js";
 export { parseFieldSpec, buildQueryExpression, type QueryFieldSpec, type QueryOptions } from "./query.js";
 export { rankSnapshotLines, type RankSnapshotOptions, type RankedSnapshotResult } from "./snapshot-rank.js";
+export { runGuardedBatch, type GuardedStep, type GuardedStepResult, type GuardedBatchResult } from "./batch-run.js";
 export { VERSION } from "./version.js";
