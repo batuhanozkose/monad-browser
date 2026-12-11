@@ -115,6 +115,7 @@ export const COMMANDS: Record<string, Cmd> = {
         focus: typeof flags.focus === "string" ? flags.focus : undefined,
         budget: flags.budget !== undefined ? num(flags.budget, 800) : undefined,
         priority: flags.priority === "content" ? "content" : flags.priority === "interactive" ? "interactive" : undefined,
+        profile: !!flags.profile,
         hints: flags["no-hints"] ? false : true,
         maxLines: num(flags["max-lines"], DEFAULT_MAX_LINES), maxText: num(flags["max-text"], 80),
         cacheMs: flags.cache || flags["cache-ms"] !== undefined ? num(flags["cache-ms"], 500) : undefined,

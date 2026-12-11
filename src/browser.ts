@@ -13,6 +13,7 @@ import { ContextPool, type ContextPoolStats } from "./context-pool.js";
 import { buildQueryExpression, parseFieldSpec, type QueryFieldSpec, type QueryOptions } from "./query.js";
 import { rankSnapshotLines } from "./snapshot-rank.js";
 import { runGuardedBatch, type GuardedStep, type GuardedBatchResult } from "./batch-run.js";
+import { PhaseProfiler, type ProfileSummary } from "./profiler.js";
 import { modifierBit, modifierKeyName, resolveKey } from "./keys.js";
 import { VERSION } from "./version.js";
 
@@ -257,6 +258,7 @@ export class Browser {
   /** Optional flow capture listener attached by `src/flow.ts`. */
   flowCaptureListener?: (ev: { tabId: string; sessionId: string; request: NetRequest }) => void;
   private contextPool?: ContextPool<string>;
+  private lastProfile?: ProfileSummary;
 
   constructor(private opts: BrowserOptions = {}) {
     if (opts.allowedDomains !== undefined) {
@@ -274,6 +276,7 @@ export class Browser {
   get allowedDomainsList() { return this.allowedDomains; }
   cdpUrl() { return this.chrome?.wsUrl ?? this.opts.cdpEndpoint ?? ""; }
   contextPoolStats(): ContextPoolStats | undefined { return this.contextPool?.stats(); }
+  lastSnapshotProfile(): ProfileSummary | undefined { return this.lastProfile; }
   lastSnapshotMeta() { const last = this.tab().last; return last ? { lines: last.lines, key: last.key, rev: last.rev } : undefined; }
   currentRevision() { return this.tab().rev; }
   currentTabSessionId() { return this.tab().sessionId; }
@@ -800,8 +803,9 @@ export class Browser {
    * page and option set. `full` forces a full snapshot and resets the baseline; `json` returns the
    * compact machine-applicable form (`full` | `unchanged` | `delta` + revision).
    */
-  async snapshot(opts: SnapshotOptions & { diff?: boolean; full?: boolean; json?: boolean; cacheMs?: number; selector?: string; rootRef?: string; focus?: string; budget?: number; priority?: "interactive" | "content" } = {}) {
+  async snapshot(opts: SnapshotOptions & { diff?: boolean; full?: boolean; json?: boolean; cacheMs?: number; selector?: string; rootRef?: string; focus?: string; budget?: number; priority?: "interactive" | "content"; profile?: boolean } = {}) {
     const tab = this.tab();
+    const prof = opts.profile ? new PhaseProfiler() : undefined;
     await this.ensureLive(tab);
     if (this.pendingDialog) return `dialog pending: ${this.pendingDialog.type}: ${this.pendingDialog.message} — use mb dialog accept|dismiss`;
     const ttl = opts.cacheMs ?? snapshotCacheMs();
@@ -810,10 +814,13 @@ export class Browser {
     let preVersion: string | undefined;
     if (verify && !this.dialogs.length) {
       const cached = tab.cache;
-      preVersion = await this.docVersion(cached?.version);
+      preVersion = prof
+        ? await prof.measure("docVersion", () => this.docVersion(cached?.version))
+        : await this.docVersion(cached?.version);
       if (preVersion !== undefined && cached?.sig === sig && cached === tab.cache && tab.last && !this.dialogs.length && preVersion === cached.version
           && (opts.diff || opts.json || Date.now() - cached.at < ttl)) {
         const revision = tab.last.rev = ++tab.rev;
+        if (prof) { prof.addCounter("cacheHit", 1); this.lastProfile = prof.summary(); }
         if (opts.diff) return opts.json ? JSON.stringify({ kind: "unchanged", revision }) : `unchanged rev ${revision}`;
         if (opts.json) return JSON.stringify({ kind: "full", revision, tree: tab.last.lines.join("\n") });
         return cached.text;
@@ -839,9 +846,16 @@ export class Browser {
       axIndex: tab.axIndex,
     };
     const [res, { url, title, webmcp }] = await Promise.all([
-      takeSnapshot(this.cdp, tab.sessionId, tab.refs, snapOpts, tab.oopifs),
-      this.info(),
+      prof
+        ? prof.measure("takeSnapshot", () => takeSnapshot(this.cdp, tab.sessionId, tab.refs, snapOpts, tab.oopifs))
+        : takeSnapshot(this.cdp, tab.sessionId, tab.refs, snapOpts, tab.oopifs),
+      prof ? prof.measure("info", () => this.info()) : this.info(),
     ]);
+    if (prof) {
+      prof.addCounter("refs", res.refCount);
+      prof.addCounter("lines", res.lines);
+      this.lastProfile = prof.summary();
+    }
     const extra: string[] = [];
     if (this.dialogs.length) extra.push(`dialogs: ${this.dialogs.splice(0).join(" | ")}`);
     if (webmcp) extra.push(`webmcp: tools available (run \`mb webmcp list\`)`);

@@ -3,6 +3,7 @@ import { loginWithVault } from "./auth.js";
 import type { Browser, IsolatedRenderOptions, IsolatedRenderResult } from "./browser.js";
 import { parseArgs } from "./commands.js";
 import { resolveProfileOption } from "./profiles.js";
+import { explainWatch } from "./profiler.js";
 import { WATCH_HELP } from "./watch-usage.js";
 import { paint, type Ui } from "./ui/color.js";
 import { renderWatchAdd, renderWatchError, renderWatchFire, renderWatchList, renderWatchLogs, renderWatchRemove } from "./ui/watch.js";
@@ -345,6 +346,22 @@ export async function runWatchCommand(argv: string[], opts: Opts): Promise<Watch
     if (args.length !== 1) throw new Error("usage: mb watch remove <name>");
     const removed = await removeWatch(args[0]);
     return { out: json ? JSON.stringify({ removed: removed.name }) : opts.ui ? renderWatchRemove(removed.name, opts.ui) : `ok removed ${removed.name}` };
+  }
+
+  if (sub === "explain") {
+    if (args.length !== 1) throw new Error("usage: mb watch explain <name> [--json]");
+    const { file } = readWatchFile();
+    const w = file.watches.find((x) => x.name === args[0]);
+    if (!w) throw new Error(`no watcher named ${args[0]}`);
+    const exp = explainWatch(w);
+    if (json) return { out: JSON.stringify(exp, null, 2) };
+    return {
+      out: [
+        `${exp.name} (${exp.kind}) · status: ${exp.status} · tier: ${exp.lastTier}${exp.lastFallbackReason ? ` (fallback: ${exp.lastFallbackReason})` : ""}`,
+        `reason: ${exp.reason}`,
+        `next check in: ${formatDuration(exp.nextCheckInMs)} · fires: ${exp.totalFires} · errors: ${exp.consecutiveErrors} · lastValue: ${exp.lastValueBytes} B`,
+      ].join("\n"),
+    };
   }
 
   if (sub === "logs") {

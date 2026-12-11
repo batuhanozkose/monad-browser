@@ -59,20 +59,34 @@ export type WatchExplanation = {
   enabled: boolean;
   kind: string;
   lastTier: string;
+  lastFallbackReason: string | null;
   status: "paused" | "auth-expired" | "error-backoff" | "confirm-pending" | "cooldown-active" | "active";
   reason: string;
   nextCheckInMs: number;
   consecutiveErrors: number;
   pendingStreak: number;
   totalFires: number;
-  lastValuePreview: string;
+  lastValueBytes: number;
+  lastHashPrefix: string;
+  lastValuePreview?: string;
 };
 
-const redactSecrets = (s: string) =>
-  s.replace(/(authorization|cookie|token|password|secret|api[_-]?key)\s*[:=]\s*(?:bearer\s+|basic\s+)?\S+/gi, "$1: [redacted]");
+/**
+ * Redact multi-value headers (Cookie, Set-Cookie, Authorization, X-Api-Key, etc.) to end-of-line,
+ * plus structured key=value and JSON credential fields.
+ */
+export function redactDiagnosticText(s: string): string {
+  return s
+    // Full header line value (handles multi-cookie "Cookie: a=X; session=CANARY")
+    .replace(/\b(cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-auth-token)\s*:\s*[^\r\n]*/gi, "$1: [redacted]")
+    // JSON-style quoted secret values
+    .replace(/("(?:token|access_token|refresh_token|secret|password|passwd|api_?key|session|sid|cookie|jwt|auth)"\s*:\s*)"[^"]*"/gi, '$1"[redacted]"')
+    // Key=value / key:value pairs
+    .replace(/\b(token|access_token|refresh_token|secret|password|passwd|api_?key|session|sid|jwt|auth)\s*[:=]\s*(?:bearer\s+|basic\s+)?[^\s;,&"']+/gi, "$1=[redacted]");
+}
 
 /** Explain a watcher's current scheduling and notification state without triggering a check. */
-export function explainWatch(w: Watch, now = Date.now()): WatchExplanation {
+export function explainWatch(w: Watch, now = Date.now(), opts: { includePreview?: boolean } = {}): WatchExplanation {
   const nextCheckInMs = Math.max(0, w.nextCheckAt - now);
   let status: WatchExplanation["status"] = "active";
   let reason = "Waiting for next scheduled check.";
@@ -84,7 +98,7 @@ export function explainWatch(w: Watch, now = Date.now()): WatchExplanation {
     reason = "Session/auth expired; refresh vault credentials or re-capture session.";
   } else if (w.consecutiveErrors > 0) {
     status = "error-backoff";
-    reason = `In exponential backoff after ${w.consecutiveErrors} consecutive error(s): ${redactSecrets(w.lastError ?? "unknown")}`;
+    reason = `In exponential backoff after ${w.consecutiveErrors} consecutive error(s): ${redactDiagnosticText(w.lastError ?? "unknown")}`;
   } else if ((w.confirmCount ?? 1) > 1 && (w.pendingStreak ?? 0) > 0 && (w.pendingStreak ?? 0) < (w.confirmCount ?? 1)) {
     status = "confirm-pending";
     reason = `Condition matched ${w.pendingStreak}/${w.confirmCount} times; awaiting confirmation before firing.`;
@@ -93,18 +107,23 @@ export function explainWatch(w: Watch, now = Date.now()): WatchExplanation {
     reason = `In cooldown (${Math.ceil((w.cooldownSeconds * 1000 - (now - w.lastFiredAt)) / 1000)}s remaining); repeat fires suppressed.`;
   }
 
-  const preview = redactSecrets(w.lastValue.slice(0, 120));
-  return {
+  const out: WatchExplanation = {
     name: w.name,
     enabled: w.enabled,
     kind: w.kind,
     lastTier: w.lastTier ?? "none",
+    lastFallbackReason: w.lastFallbackReason ?? null,
     status,
     reason,
     nextCheckInMs,
     consecutiveErrors: w.consecutiveErrors,
     pendingStreak: w.pendingStreak ?? 0,
     totalFires: w.totalFires,
-    lastValuePreview: preview,
+    lastValueBytes: Buffer.byteLength(w.lastValue ?? ""),
+    lastHashPrefix: (w.lastHash ?? "").slice(0, 12),
   };
+  if (opts.includePreview) {
+    out.lastValuePreview = redactDiagnosticText((w.lastValue ?? "").slice(0, 120));
+  }
+  return out;
 }
