@@ -104,6 +104,8 @@ export function lazyRenderer(profile?: string, opts: { browserIdleMs?: number; l
     cancelSleep();
     if (!browser) {
       const { Browser } = await import("./browser.js");
+      // Another check in this wave may have launched Chrome during the import.
+      if (browser) { await starting; return browser; }
       let userDataDir: string | undefined;
       let ephemeralProfileDir: string | undefined;
       let extraArgs: string[] | undefined;

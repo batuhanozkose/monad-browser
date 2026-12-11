@@ -24,13 +24,13 @@ commands:
       --confirm <N>                  require condition to hold for N consecutive checks (anti-flapping)
       --cooldown <duration>          minimum wait between fires (e.g. 30m)
       --threshold <0..1>             pixel diff threshold for visual: extraction (default 0.02)
-      --exec <command>               run on fire (no shell; gets MB_WATCH_* env vars + JSON on stdin)
+      --exec <command>               run on fire (no shell; MB_WATCH_* + JSON stdin; output discarded)
       --notify [url|os]              POST to MONAD_WATCH_NOTIFY_URL, a custom webhook URL, or native OS notification
       --notify-format <fmt>          auto | ntfy | slack | discord | telegram | json | os
       --json                         machine-readable result
   test <url|owner/repo>  dry-run a watch configuration without saving it
   list [--json]          show watchers, status, tier, next check and last error
-  check [name|all]       check now; prints only fired watchers
+  check [name|all]       check now; all checks up to four enabled watchers at once
   pause <name>           disable scheduled checks for a watcher
   resume <name>          re-enable scheduled checks for a watcher
   edit <name> [flags]    update interval, condition, extract, auth, hooks, etc.
@@ -43,6 +43,7 @@ commands:
                          30s/5m/1h, a bare number of seconds, 0 or off
 
 conditions:
+  RSS/release text filters match new entries by ID, then link or title.
   changed | contains "x" | not-contains "x" | matches /re/
   > 10 | >= 10 | < 5 | <= 5 | == 0 | != 0
   increased | decreased | delta > 10 | delta < -5 | delta > 10% | delta < -15% | present | missing

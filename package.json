@@ -53,7 +53,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test test/unit.test.mjs test/watch.test.mjs test/ui.test.mjs && node --test test/e2e.test.mjs test/watch-e2e.test.mjs test/v03.test.mjs",
+    "test": "npm run build && node --test test/unit.test.mjs test/diff.test.mjs test/watch.test.mjs test/ui.test.mjs && node --test test/e2e.test.mjs test/watch-e2e.test.mjs test/v03.test.mjs",
     "test:ui": "npm run build && node --test test/ui.test.mjs",
     "test:shells": "node test/shell-e2e.mjs",
     "test:matrix": "node test/matrix.mjs",

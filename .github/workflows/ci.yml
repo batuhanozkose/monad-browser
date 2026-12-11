@@ -45,7 +45,7 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - name: unit tests
-        run: node --test test/unit.test.mjs test/watch.test.mjs test/ui.test.mjs
+        run: node --test test/unit.test.mjs test/diff.test.mjs test/watch.test.mjs test/ui.test.mjs
       - name: watch e2e (local fixture, no Chrome)
         run: node --test test/watch-e2e.test.mjs
       - name: detect Chrome

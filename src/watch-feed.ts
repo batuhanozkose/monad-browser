@@ -1,5 +1,5 @@
 // RSS 2.0 / RSS 1.0 (RDF) / Atom parsing without a runtime dependency. Feeds are watched as
-// "title — link" lines, so a new line is a new entry.
+// "title — link" lines for display. Watch tracks stable entry identities separately.
 import { decodeEntities } from "./read.js";
 
 export type FeedEntry = { id: string; title: string; link: string };

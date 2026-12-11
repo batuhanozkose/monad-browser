@@ -69,7 +69,7 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "browser_snapshot",
-    description: "Accessibility snapshot with @N refs. Supports interactive, diff, full, json, viewport-only (~7ms), and selector/root scoping.",
+    description: "Accessibility snapshot with @N refs. Diff and JSON may reuse verified unchanged trees; full forces capture. Supports interactive, viewport-only and selector/root scoping.",
     inputSchema: obj({
       interactive: { type: "boolean", description: "only interactive elements" },
       diff: { type: "boolean" },

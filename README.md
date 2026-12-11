@@ -357,7 +357,7 @@ width for tests or unusual multiplexers. The ASCII set never changes meaning: `o
 | Command | What it does |
 | --- | --- |
 | `open <url> [-s] [-i]` | navigate the current tab (aliases `goto`, `navigate`) |
-| `snapshot [-i] [-d] [--full] [--json] [--max-lines N] [--max-text N] [--cache] [--cache-ms N]` | accessibility snapshot with `@N` refs (`-i` interactive only, `-d` only changes) |
+| `snapshot [-i] [-d] [--full] [--json] [--max-lines N] [--max-text N] [--cache] [--cache-ms N]` | accessibility snapshot with `@N` refs. Diff and JSON can reuse a verified unchanged tree on simple documents. Stylesheets, frames and author shadow roots force recapture. `--full` always recaptures. |
 | `click <target> [--button right] [--count 2] [--new-tab] [-s]` | click, auto-waiting |
 | `fill <target> <text> [--submit] [-s]` | clear and type; `--submit` presses Enter |
 | `type <text> [--into @ref]` · `keyboard type\|inserttext <text>` | insert text / real keystrokes |
@@ -531,13 +531,17 @@ plain, byte-for-byte stable.
 // mb watch run --json      -> one JSON object per line: { "type": "fired" | "error", … }
 ```
 
+`watch check all` claims up to four enabled watches at a time. Long checks renew their leases. Watch batches routine results for up to 25 ms; fires and failures flush immediately. Pausing or editing a watch invalidates outstanding results. Hooks run after the registry commit, so a crash between commit and dispatch can lose a notification.
+
+RSS and release text filters compare new entries by GUID or Atom ID, falling back to link and then title. Reordering, removing or retitling an existing ID does not count as a new entry. `changed` still tracks display changes. Existing registries compare display lines once to establish the identity baseline.
+
 ### Hooks
 
 Both hooks are off by default and run **only after a condition fires**:
 
 - `--exec '<command>'` runs the command without a shell (`spawn` with argv, quotes group
   arguments; `;`, `|`, `$()` and backticks are literal). A timeout or non-zero exit is recorded in
-  `mb watch logs`; it does not stop the watcher.
+  `mb watch logs`; child output is discarded to keep secrets out of logs. Timeouts escalate to a forced kill of the process group on POSIX and the direct child on Windows.
 - `--notify` sends one HTTP POST to `MONAD_WATCH_NOTIFY_URL` (or `watchNotifyUrl` in
   `monad-browser.json` / `~/.monad-browser/config.json`). The body is the fired diff; the `Title`
   header is `watch: <name>`. This works with ntfy and similar services.

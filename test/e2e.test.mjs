@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
 import { findChrome } from "../dist/chrome.js";
+import { Browser } from "../dist/browser.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const cli = join(here, "..", "dist", "cli.js");
@@ -179,6 +180,46 @@ test("snapshot cache reuses an unchanged page and invalidates after a mutation",
   mb("open", `${F}/form.html`);
 });
 
+test("verified snapshots skip AX reads but never publish a racing capture", { skip }, async (t) => {
+  const browser = new Browser({ executable: findChrome(), extraArgs: ["--no-sandbox"] });
+  await browser.start();
+  t.after(() => browser.close());
+  await browser.goto(`${F}/many.html`);
+  const info = t.mock.method(browser, "info");
+  const snapshot = async (opts = {}) => JSON.parse(await browser.snapshot({ json: true, diff: true, ...opts }));
+  const first = await snapshot();
+  assert.deepEqual(await snapshot(), { kind: "unchanged", revision: first.revision + 1 });
+  assert.equal(info.mock.callCount(), 1);
+  assert.equal((await snapshot({ full: true })).tree, first.tree);
+  assert.equal(info.mock.callCount(), 2);
+  const version = browser.docVersion.bind(browser);
+  let probes = 0;
+  browser.docVersion = async (candidate) => {
+    if (++probes === 2) await browser.evaluate(`document.querySelector('input').value='racing'`);
+    return version(candidate);
+  };
+  await snapshot();
+  assert.match((await snapshot({ diff: false })).tree, /racing/);
+});
+
+test("snapshot cache tracks silent controls and bypasses CSS, shadow trees and frames", { skip }, () => {
+  const read = () => mb("snapshot", "--cache-ms", "60000");
+  for (const [setup, change] of [
+    [`document.querySelector('input').value='before'`, `document.querySelector('input').value='after!'`],
+    [`document.head.append(document.createElement('style'))`, `document.styleSheets[0].insertRule('h1 {display:none}')`],
+    [`window.root=document.querySelector('.card').attachShadow({mode:'closed'}); root.innerHTML='<button>before</button>'`, `root.firstChild.textContent='after'`],
+    [`window.frameEl=document.body.appendChild(document.createElement('iframe')); frameEl.contentDocument.body.innerHTML='<button>before</button>'`, `frameEl.contentDocument.querySelector('button').textContent='after'`],
+  ]) {
+    mb("open", `${F}/form.html`);
+    mb("eval", `${setup}; return 1`);
+    const before = read();
+    mb("eval", `${change}; return 1`);
+    const after = read();
+    assert.notEqual(after, before, change);
+    assert.equal(after, mb("snapshot", "--full"));
+  }
+});
+
 test("snapshot cache is invalidated by a reload that changes the page", { skip }, async () => {
   const { spawn } = await import("node:child_process");
   const srv = spawn(process.execPath, ["-e", `let n=0;require("http").createServer((q,r)=>{if(q.url!=="/"){r.writeHead(404);return r.end()}r.setHeader("content-type","text/html");r.end("<html><head><title>v</title></head><body><h1>v"+(++n)+"</h1></body></html>")}).listen(18093,()=>console.log("up"))`]);
@@ -334,6 +375,8 @@ test("json snapshot delta applies to the previous tree", { skip }, () => {
   mb("fill", "@3", "X");
   const delta = JSON.parse(mb("snapshot", "-i", "--json", "-d"));
   assert.equal(delta.kind, "delta");
+  assert.equal(delta.baseRevision, unchanged.revision);
+  assert.equal(delta.revision, unchanged.revision + 1);
   const lines = full.tree.split("\n");
   lines.splice(delta.treeChange.startLine, delta.treeChange.deleteCount, ...delta.treeChange.lines);
   const next = JSON.parse(mb("snapshot", "-i", "--json", "--full"));
@@ -391,6 +434,18 @@ test("doctor and skills work without a browser", { skip: false }, () => {
   // Help must not run the command (mcp would otherwise wait on stdin).
   assert.match(execFileSync(process.execPath, [cli, "mcp", "--help"], { env, encoding: "utf8", timeout: 2000 }), /^usage: mb mcp/);
   assert.match(execFileSync(process.execPath, [cli, "snapshot", "--help"], { env, encoding: "utf8", timeout: 2000 }), /^usage: mb snapshot/);
+});
+
+test("json delta compares serialized UTF-8 bytes even when most lines change", { skip }, () => {
+  mb("open", `${F}/many.html`);
+  mb("eval", `document.body.innerHTML='<button>'+ '界'.repeat(75) + '</button>' + '<input value=x>'.repeat(6); return 1`);
+  const first = JSON.parse(mb("snapshot", "-i", "--json"));
+  mb("eval", `document.querySelectorAll('input').forEach(b => b.value='y'); return 1`);
+  const delta = JSON.parse(mb("snapshot", "-i", "--json", "-d"));
+  const full = JSON.parse(mb("snapshot", "-i", "--json", "--full"));
+  assert.equal(delta.kind, "delta");
+  assert.ok(Buffer.byteLength(JSON.stringify(delta)) < Buffer.byteLength(JSON.stringify(full)) * 0.7);
+  assert.equal([first.tree.split("\n")[0], ...delta.treeChange.lines].join("\n"), full.tree);
 });
 
 test("json delta falls back to full when the splice would not save space", { skip }, () => {

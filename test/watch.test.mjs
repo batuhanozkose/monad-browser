@@ -1,6 +1,7 @@
 // Watch unit tests: conditions, extraction, feeds, JSON paths, diff, backoff and state.
 // No Chrome and no network.
 import { test } from "node:test";
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,7 +12,7 @@ import {
   publicOutcome, publicWatch, readWatchFile, releasesFeedUrl, shouldFire, splitCommand,
   truncateBytes, watchFile, writeWatchFile, mutateWatchFile,
   parseIdleMs, claimDueWatches, claimWatches, applyOutcome, applyOutcomes, createOutcomeBatcher, checkWatches, acquireSchedulerLease, releaseSchedulerLease, MAX_EVENT_SUMMARY_BYTES,
-  addWatch, editWatch, pauseWatch, removeWatch, runExec,
+  addWatch, editWatch, pauseWatch, removeWatch, runExec, runWatchForeground, WATCH_LEASE_MS,
 } from "../dist/watch.js";
 import { parseBrowserIdleMs } from "../dist/watch-cli.js";
 import { extractCss, extractText, parseHtml, querySelectorAll } from "../dist/watch-html.js";
@@ -514,6 +515,10 @@ test("reordered feed entries do not trigger contains filters and duplicate title
 
 test("runExec bounds shutdown, escalates SIGTERM->SIGKILL, and redacts sensitive stderr (#17)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "mb-watch-exec-"));
+  await assert.rejects(
+    runExec(`"${process.execPath}" -e "console.error('Cookie: a=ONE; session=CANARY');process.exitCode=1"`, dir),
+    err => /exec exited 1/.test(err.message) && !/CANARY|ONE/.test(err.message),
+  );
   await runExec(`"${process.execPath}" -e "process.exit(0)"`, dir, 5000);
   await assert.rejects(
     runExec(`"${process.execPath}" -e "console.error('Authorization: Bearer supersecret'); process.exit(1)"`, dir, 5000),
@@ -526,4 +531,71 @@ test("runExec bounds shutdown, escalates SIGTERM->SIGKILL, and redacts sensitive
     /timed out/,
   );
   assert.ok(Date.now() - t0 < 2000, "escalation must complete within bounded grace period");
+});
+
+test("hook timeout kills a TERM-resistant descendant after its leader exits", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mb-hook-group-"));
+  writeFileSync(join(dir, "parent.cjs"), `require('node:child_process').spawn(process.execPath,['child.cjs']);`);
+  writeFileSync(join(dir, "child.cjs"), `
+    process.on('SIGTERM', () => {});
+    require('node:fs').writeFileSync('started','yes');
+    setTimeout(() => require('node:fs').writeFileSync('survived','yes'), 1000);
+  `);
+  await assert.rejects(runExec(`"${process.execPath}" parent.cjs`, dir, 600), /timed out/);
+  assert.equal(readFileSync(join(dir, "started"), "utf8"), "yes");
+  await new Promise(resolve => setTimeout(resolve, 1000));
+  assert.ok(!readdirSync(dir).includes("survived"));
+});
+
+test("a pending batch keeps a standalone Node process alive until commit", () => {
+  const home = mkdtempSync(join(tmpdir(), "mb-drain-"));
+  const script = `import {createOutcomeBatcher} from '${new URL("../dist/watch.js", import.meta.url)}';
+    await createOutcomeBatcher().submit({name:'deleted',ok:true}); console.log('drained')`;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, MONAD_HOME: home }, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.trim(), "drained");
+});
+
+test("manual waves migrate legacy IDs and skip a watch paused while queued", async t => {
+  const old = process.env.MONAD_HOME;
+  process.env.MONAD_HOME = mkdtempSync(join(tmpdir(), "mb-wave-"));
+  t.after(() => { if (old === undefined) delete process.env.MONAD_HOME; else process.env.MONAD_HOME = old; });
+  const renderContext = async () => ({ html: "baseline" });
+  for (let i = 0; i < 5; i++) {
+    await addWatch({ source: `https://example.com/${i}`, name: `w${i}`, every: "5m", render: true }, { renderContext });
+  }
+  await mutateWatchFile(file => { for (const w of file.watches) delete w.id; });
+  let calls = 0;
+  const result = await checkWatches("all", { renderContext: async () => {
+    if (++calls === 1) await pauseWatch("w4");
+    return renderContext();
+  } });
+  assert.equal(calls, 4);
+  assert.deepEqual(result, { checked: 4, skipped: ["w4"], fired: [], errors: [] });
+  const checked = readWatchFile().file.watches.slice(0, 4);
+  assert.ok(checked.every(w => w.id && !w.attemptToken));
+  assert.equal(new Set(checked.map(w => w.id)).size, 4);
+});
+
+test("foreground renews the active attempt and suppresses a result invalidated by pause", async t => {
+  const old = process.env.MONAD_HOME;
+  process.env.MONAD_HOME = mkdtempSync(join(tmpdir(), "mb-renew-"));
+  t.after(() => { if (old === undefined) delete process.env.MONAD_HOME; else process.env.MONAD_HOME = old; });
+  await addWatch({ source: "https://example.com/", name: "slow", every: "5m", render: true },
+    { renderContext: async () => ({ html: "baseline" }), now: Date.now() - 600_000 });
+  const ac = new AbortController();
+  let before, after, shown = 0;
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() });
+  await runWatchForeground({ signal: ac.signal, format: () => { shown++; return "stale"; }, renderContext: async () => {
+    before = readWatchFile().file.watches[0].checkingUntil;
+    t.mock.timers.tick(WATCH_LEASE_MS / 3);
+    await new Promise(resolve => setImmediate(resolve));
+    after = readWatchFile().file.watches[0].checkingUntil;
+    await pauseWatch("slow");
+    ac.abort();
+    return { html: "changed" };
+  } });
+  assert.ok(after > before);
+  assert.equal(shown, 0);
+  assert.equal(readWatchFile().file.watches[0].lastValue, "baseline");
 });

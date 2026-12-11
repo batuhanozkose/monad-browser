@@ -145,6 +145,11 @@ function diffLinear(
 export function diffLines(a: string[], b: string[]): Op[];
 export function diffLines(a: string[], b: string[], maxD: number): Op[] | null;
 export function diffLines(a: string[], b: string[], maxD?: number): Op[] | null {
+  // Edit counts and the typed-array offsets derived from them must be integers.
+  if (maxD !== undefined) {
+    if (!(maxD >= 0)) return null;
+    maxD = Math.floor(maxD);
+  }
   const minLen = Math.min(a.length, b.length);
   let prefix = 0;
   while (prefix < minLen && a[prefix] === b[prefix]) prefix++;
@@ -251,6 +256,8 @@ export function treeChange(prev: string[], next: string[]): TreeChange {
 export function applyTreeChange(prev: string[], change: TreeChange): string[] {
   const start = Math.max(0, Math.min(change.startLine, prev.length));
   const end = Math.max(start, Math.min(start + change.deleteCount, prev.length));
+  if (start === 0 && end === prev.length) return change.lines.slice();
+  if (start === end && !change.lines.length) return prev.slice();
   return prev.slice(0, start).concat(change.lines, prev.slice(end));
 }
 

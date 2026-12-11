@@ -59,7 +59,7 @@ const srv = http.createServer((req, res) => {
     return;
   }
   if (u.pathname === "/feed.xml") {
-    const items = state.feed.map((e) => "<item><title>" + e.title + "</title><link>" + (e.link || origin + "/docs") + "</link></item>").join("");
+    const items = state.feed.map((e) => "<item><guid>" + (e.id || "") + "</guid><title>" + e.title + "</title><link>" + (e.link || origin + "/docs") + "</link></item>").join("");
     res.setHeader("content-type", "application/rss+xml");
     res.end("<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>Fixture</title>" + items + "</channel></rss>");
     return;
@@ -198,6 +198,24 @@ test("RSS watcher fires on a new matching entry", async () => {
   assert.match(check.fired[0].next, /Docs/);
   assert.equal(json("watch", "check", "e2e-rss", "--json").fired.length, 0);
   remove("e2e-rss");
+});
+
+test("RSS filters follow GUIDs across rotation, edits and duplicate removal", async () => {
+  const feed = (...ids) => setState({ feed: ids.map(id => ({ id, title: "News" })) });
+  await feed("a");
+  ok("watch", "add", `${base}/feed.xml`, "--kind", "rss", "--condition", "contains News", "--every", "1h", "--name", "guid");
+  const check = () => json("watch", "check", "guid", "--json").fired.length;
+  await feed("b");
+  assert.equal(check(), 1);
+  await feed("b", "c");
+  assert.equal(check(), 1);
+  await feed("c", "b");
+  assert.equal(check(), 0);
+  await feed("b");
+  assert.equal(check(), 0);
+  await setState({ feed: [{ id: "b", title: "News updated" }] });
+  assert.equal(check(), 0);
+  remove("guid");
 });
 
 test("network errors back off, stay visible, and never kill the watcher", () => {

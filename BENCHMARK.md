@@ -1,5 +1,22 @@
 # Benchmark: monad-browser vs the field
 
+### Local regression checks for #12–#18 (2026-12-11)
+
+Linux x64, Node 26.13.1, Chrome for Testing 159. Compared to `44892a9` in the same orb. These are engine measurements, not cross-tool CLI numbers.
+
+| Workload | Before | After |
+|---|---:|---:|
+| `checkWatches("all")`, 100 unchanged loopback HTTP watches | 355.11 ms | 113.99 ms |
+| Atomic registry replacements per run | 200 | 50 |
+| Interactive JSON diff on `test/fixtures/many.html`, unchanged | 8.54 ms | 2.97 ms |
+| Same fixture, silent input value change before each snapshot | 9.26 ms | 11.08 ms |
+| SDK applyTreeChange, 200k insertions | 0.469 ms | 0.298 ms |
+| Disjoint 2k vs 2k diff | 0.409 ms | 0.473 ms |
+
+Watch: median of five alternating runs after one warmup per version, fresh state directories, four workers, actual HTTP and atomic writes. Counted renames to watches.json, verified 100 requests, persisted values and released leases. Slow responses and critical events can force smaller batches. Chrome: median of 31 after four warmups, verified each returned revision or changed value. Validation adds overhead when the page changes. SDK/diff: median of 11 after three warmups, 96 MiB old-space cap. The disjoint optimization predates this patch (`fceffb6`: 118.717 ms); this run shows no further gain there.
+
+### Historical comparison
+
 Measured 2026-10-09. Every tool drove the **same Chromium 154 binary** (linux/arm64, headless) through the same local proxy, against the same pages, back to back.
 Tokens are counted with `o200k_base` (js-tiktoken) on exactly the text an agent would read. Latencies are medians (n=3, clicks n=5) from one machine; treat differences under ~20% as noise.
 Harness: [`bench/`](bench/) — `node bench.mjs <tool>`, `node scripts.mjs <tool>`, `node fidelity.mjs`, `node report.mjs`.

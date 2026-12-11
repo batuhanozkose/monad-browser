@@ -27,6 +27,7 @@ A warm daemon keeps Chrome open between calls; a 36 KB C11 native thin client ma
    With \`-s\` an action prints only what changed on the page (a diff), not the whole page again.
 
 ## Read and query before snapshotting
+- Diff and JSON snapshots can reuse verified unchanged trees. Use \`--full\` to force a fresh capture.
 - \`mb read <url> [--auth NAME]\` fetches markdown / \`llms.txt\` without launching Chrome; \`mb read\` reads the active tab.
   For URLs, add \`--outline\`, \`--filter <text>\`, \`--llms index|full\`, or \`--require-md\`.
 - \`mb get text|value|count|box|styles <target>\` reads one value instead of a whole snapshot;
@@ -116,12 +117,13 @@ Monitor authenticated dashboards, JSON APIs, visual charts, pages, RSS feeds and
    Add \`--auth-check 'css:.user-badge'\` or \`--expect-url '**/dashboard*'\` and \`--auto-reauth\`.
 
 5. Conditions & anti-flapping:
+   RSS and release text filters match new identities (ID, then link or title). Use \`changed\` to include display edits.
    \`changed\`, \`contains "x"\`, \`not-contains "x"\`, \`matches /re/\`, \`> 10\`, \`< 5\`, \`== 0\`,
    \`increased\`, \`decreased\`, \`delta > 10%\`, \`delta < -50\`, \`present\`, \`missing\`.
    Add \`--confirm 2\` (consecutive checks) and \`--cooldown 30m\`.
 
 6. Hooks & management:
-   - \`--exec './alert.sh'\` receives \`MB_WATCH_NAME/SOURCE/PREV/NEXT/DIFF/AT\` env vars + JSON on stdin.
+   - \`--exec './alert.sh'\` receives \`MB_WATCH_NAME/SOURCE/PREV/NEXT/DIFF/AT\` env vars + JSON on stdin. Child output is discarded.
    - \`--notify <url|os> --notify-format auto|ntfy|slack|discord|telegram|json|os\`.
    - Manage: \`mb watch list|check|pause|resume|edit|history|logs|remove|run\`.
 `;

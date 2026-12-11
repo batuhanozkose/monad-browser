@@ -4,7 +4,10 @@ import { diffLines, renderDiff, treeChange, applyTreeChange } from "../dist/diff
 
 function reconstruct(a, ops) {
   const out = [];
+  let cursor = 0;
   for (const op of ops) {
+    assert.equal(op.a, cursor);
+    if (op.t !== "+") cursor++;
     if (op.t === "=") {
       assert.equal(a[op.a], op.line, `equal op offset mismatch at ${op.a}`);
       out.push(op.line);
@@ -14,8 +17,55 @@ function reconstruct(a, ops) {
       out.push(op.line);
     }
   }
+  assert.equal(cursor, a.length);
   return out;
 }
+
+// Independent insertion/deletion distance oracle (no substitutions).
+function distance(a, b) {
+  const row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (const line of a) {
+    let diagonal = row[0]++;
+    for (let j = 1; j <= b.length; j++) {
+      const above = row[j];
+      row[j] = line === b[j - 1] ? diagonal : 1 + Math.min(above, row[j - 1]);
+      diagonal = above;
+    }
+  }
+  return row[b.length];
+}
+
+test("seeded differential: shortest scripts, caps and patch chains across trace and linear paths", () => {
+  let seed = 0xdecafbad;
+  const rand = n => Math.floor(((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32) * n);
+  const lines = n => Array.from({ length: n }, () => String(rand(8)));
+  let prev = [];
+  for (let i = 0; i < 256; i++) {
+    const next = lines(rand(48));
+    const a = prev.slice(), b = next.slice();
+    if (i < 6) {
+      // Private padding forces D > 1024; the shared interior defeats the disjoint shortcut.
+      a.unshift("head", ...Array(520).fill("left"), "shared");
+      b.unshift("head", "shared");
+      a.push("tail");
+      b.push(...Array(520 + ((a.length + b.length + 1 + i) % 2)).fill("right"), "tail");
+    }
+    const d = distance(a, b);
+    assert.equal(diffLines(a, b, d - 1), null);
+    for (const cap of [undefined, d, d + 1]) {
+      const ops = diffLines(a, b, cap);
+      assert.deepEqual(reconstruct(a, ops), b);
+      assert.equal(ops.filter(op => op.t !== "=").length, d);
+    }
+    prev = applyTreeChange(prev, treeChange(prev, next));
+    assert.deepEqual(prev, next);
+  }
+});
+
+test("fractional maxD accepts an integral shortest path within budget", () => {
+  const a = ["a", "b"], b = ["b", "c"];
+  assert.deepEqual(diffLines(a, b, 2.5), diffLines(a, b));
+});
 
 test("diffLines: empty arrays, duplicates, shared edges, one shared line", () => {
   const cases = [
@@ -54,7 +104,7 @@ test("diffLines: disjoint fast path matches exact offsets and respects maxD ±1"
 });
 
 test("diffLines: large partially overlapping churn uses linear-space exact path within bounded memory", () => {
-  // 700 lines each with 1 shared line in the middle => edit distance = 1398 > TRACE_D_LIMIT (1024)
+  // 701 lines each with 1 shared line in the middle => edit distance = 1400 > TRACE_D_LIMIT (1024)
   const a = [...Array.from({ length: 350 }, (_, i) => `a${i}`), "SHARED", ...Array.from({ length: 350 }, (_, i) => `a2_${i}`)];
   const b = [...Array.from({ length: 350 }, (_, i) => `b${i}`), "SHARED", ...Array.from({ length: 350 }, (_, i) => `b2_${i}`)];
 
@@ -80,7 +130,7 @@ test("applyTreeChange: stack-safe on 200k inserts, preserves immutability, handl
   const big = Array.from({ length: 200_000 }, (_, i) => `row ${i}`);
   const prevEmpty = [];
   const resBig = applyTreeChange(prevEmpty, treeChange(prevEmpty, big));
-  assert.equal(resBig.length, 200_000);
+  assert.deepEqual(resBig, big);
   assert.equal(prevEmpty.length, 0);
 
   const cases = [

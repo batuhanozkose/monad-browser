@@ -70,6 +70,7 @@ export type Watch = {
   configVersion?: number;
   lastValue: string;
   lastHash: string;
+  feedIds?: string[];
   etag?: string;
   lastModified?: string;
   discoveredApiUrl?: string;
@@ -99,6 +100,7 @@ export type WatchCheckOptions = {
 };
 
 export type CheckOutcome = {
+  feedIds?: string[];
   name: string;
   kind: WatchKind;
   source: string;
@@ -694,6 +696,7 @@ function normalizeWatch(raw: any): Watch | undefined {
     configVersion: Number.isFinite(raw.configVersion) ? Number(raw.configVersion) : undefined,
     lastValue: typeof raw.lastValue === "string" ? raw.lastValue : "",
     lastHash: typeof raw.lastHash === "string" ? raw.lastHash : "",
+    feedIds: Array.isArray(raw.feedIds) && raw.feedIds.every((id: unknown) => typeof id === "string") ? raw.feedIds : undefined,
     etag: typeof raw.etag === "string" ? raw.etag : undefined,
     lastModified: typeof raw.lastModified === "string" ? raw.lastModified : undefined,
     discoveredApiUrl: typeof raw.discoveredApiUrl === "string" ? raw.discoveredApiUrl : undefined,
@@ -1069,6 +1072,8 @@ function checkHttpAuthGuard(w: Watch, finalUrl: string, body: string, hasAuth: b
 }
 
 type FetchResult = {
+  feedIds?: string[];
+  additions?: string[];
   value: string;
   tier: WatchTier;
   unchanged304?: boolean;
@@ -1198,7 +1203,20 @@ async function fetchWatchDetailed(w: Watch, opts: WatchCheckOptions = {}): Promi
   }
   checkHttpAuthGuard(w, res.finalUrl, res.body, hasAuth);
   if (w.kind === "rss" || w.kind === "release") {
-    return { value: normalizeValue(feedValue(parseFeed(res.body))), tier: "http", etag: res.etag, lastModified: res.lastModified };
+    const entries = parseFeed(res.body);
+    const seen = new Set(w.feedIds);
+    const legacy = w.feedIds ? undefined : new Set(w.lastValue.split("\n"));
+    const additions: string[] = [];
+    const feedIds = entries.map((entry) => {
+      const line = feedValue([entry]);
+      const key = hashValue(entry.id || entry.link || line);
+      if (!seen.has(key) && !legacy?.has(line) && !legacy?.has(`${line} [${entry.id}]`)) additions.push(line);
+      seen.add(key);
+      return key;
+    });
+    const value = normalizeValue(feedValue(entries));
+    return { value, feedIds, additions,
+      tier: "http", etag: res.etag, lastModified: res.lastModified };
   }
   if (w.extract.mode === "css") {
     return { value: normalizeValue(extractCss(res.body, w.extract.selector!)), tier: "http", etag: res.etag, lastModified: res.lastModified };
@@ -1246,8 +1264,11 @@ export async function checkWatch(w: Watch, opts: WatchCheckOptions = {}): Promis
     const next = res.value;
     const nextHash = hashValue(next);
     const first = !w.lastHash;
-    const changed = !first && !res.unchanged304 && nextHash !== w.lastHash;
-    let fired = !first && shouldFire(w.kind, w.condition, changed, w.lastValue, next);
+    const changed = !first && !res.unchanged304 && (nextHash !== w.lastHash || !!res.additions?.length);
+    const filter = ["contains", "not-contains", "matches"].includes(w.condition.op);
+    let fired = changed && (res.additions && filter
+      ? res.additions.some((line) => conditionHolds(w.condition, line))
+      : shouldFire(w.kind, w.condition, changed, w.lastValue, next));
     let suppressedBy: "confirm" | "cooldown" | undefined;
 
     // Anti-flapping: --confirm N requires N consecutive ticks meeting the condition.
@@ -1271,7 +1292,8 @@ export async function checkWatch(w: Watch, opts: WatchCheckOptions = {}): Promis
     return {
       name: w.name, kind: w.kind, source: w.source, condition: w.condition, at,
       ok: true, fired, changed, previous: w.lastValue, next,
-      diff: fired ? diffValues(w.kind, w.lastValue, next) : "",
+      feedIds: res.feedIds,
+      diff: !fired ? "" : res.additions ? truncateBytes(res.additions.map(line => `+ ${line}`).join("\n") || "(no new entries)", 4096) : diffValues(w.kind, w.lastValue, next),
       tier: res.tier,
       etag: res.etag,
       lastModified: res.lastModified,
@@ -1351,6 +1373,7 @@ function applyOutcomeInLock(w: Watch, outcome: CheckOutcome): Watch | undefined 
   }
   w.lastValue = truncateBytes(outcome.next, MAX_VALUE_BYTES);
   w.lastHash = hashValue(w.lastValue);
+  if (outcome.feedIds) w.feedIds = outcome.feedIds;
   w.nextCheckAt = outcome.nextCheckAt;
   if (outcome.reauthenticated) {
     addEvent(w, { at: outcome.at, kind: "reauth", summary: `auto re-authenticated via vault "${w.auth}"` });
@@ -1436,7 +1459,6 @@ export function createOutcomeBatcher(opts: { maxSize?: number; flushMs?: number 
           void flushNow();
         } else if (!timer) {
           timer = setTimeout(() => { void flushNow(); }, flushMs);
-          if (typeof timer.unref === "function") timer.unref();
         }
       });
     },
@@ -1447,9 +1469,17 @@ export function createOutcomeBatcher(opts: { maxSize?: number; flushMs?: number 
   };
 }
 
-export async function checkAndApply(w: Watch, opts: WatchCheckOptions = {}): Promise<CheckOutcome> {
-  const outcome = await checkWatch(w, opts);
-  const applied = await applyOutcome(outcome);
+export async function checkAndApply(w: Watch, opts: WatchCheckOptions = {}, batch?: OutcomeBatcher): Promise<CheckOutcome> {
+  const heartbeat = w.attemptToken && setInterval(() => {
+    void mutateWatchFile(file => {
+      const current = file.watches.find(x => x.id === w.id && x.attemptToken === w.attemptToken);
+      if (!current) return false;
+      current.checkingUntil = current.nextCheckAt = Date.now() + WATCH_LEASE_MS;
+      return true;
+    }, { skipWrite: renewed => !renewed }).catch(() => { /* final commit still checks ownership */ });
+  }, WATCH_LEASE_MS / 3);
+  const outcome = await checkWatch(w, opts).finally(() => { if (heartbeat) clearInterval(heartbeat); });
+  const applied = await (batch ? batch.submit(outcome) : applyOutcome(outcome));
   if (!applied) {
     outcome.stale = true;
     return outcome;
@@ -1465,7 +1495,7 @@ export async function checkAndApply(w: Watch, opts: WatchCheckOptions = {}): Pro
   if (hookErrors?.length) {
     outcome.hookErrors = hookErrors;
     await mutateWatchFile((file) => {
-      const cur = file.watches.find((x) => x.name === w.name && (!w.id || !x.id || x.id === w.id));
+      const cur = file.watches.find(x => x.name === w.name && x.id === w.id && x.configVersion === w.configVersion && x.lastCheckAt === outcome.at);
       if (!cur) return undefined;
       for (const err of hookErrors!) {
         cur.lastError = truncateBytes(`hook: ${err}`, 512);
@@ -1486,6 +1516,7 @@ export async function claimDueWatches(now = Date.now(), limit = 4): Promise<Watc
     const claimed: Watch[] = [];
     for (const w of file.watches) {
       if (!isDue(w, now)) continue;
+      w.id ??= randomUUID();
       w.checkingUntil = now + WATCH_LEASE_MS;
       w.nextCheckAt = now + WATCH_LEASE_MS;
       w.attemptToken = randomUUID();
@@ -1497,7 +1528,7 @@ export async function claimDueWatches(now = Date.now(), limit = 4): Promise<Watc
   }, { skipWrite: (claimed) => !claimed.length });
 }
 
-export async function claimWatches(names: string[], now = Date.now()): Promise<{ claimed: Watch[]; skipped: string[]; missing: string[] }> {
+export async function claimWatches(names: string[], now = Date.now(), enabledOnly = false): Promise<{ claimed: Watch[]; skipped: string[]; missing: string[] }> {
   return mutateWatchFile((file) => {
     const wanted = new Set(names);
     const claimed: Watch[] = [];
@@ -1506,7 +1537,8 @@ export async function claimWatches(names: string[], now = Date.now()): Promise<{
     for (const w of file.watches) {
       if (!wanted.has(w.name)) continue;
       found.add(w.name);
-      if (w.checkingUntil && w.checkingUntil > now) { skipped.push(w.name); continue; }
+      if ((enabledOnly && !w.enabled) || (w.checkingUntil && w.checkingUntil > now)) { skipped.push(w.name); continue; }
+      w.id ??= randomUUID();
       w.checkingUntil = now + WATCH_LEASE_MS;
       w.nextCheckAt = now + WATCH_LEASE_MS;
       w.attemptToken = randomUUID();
@@ -1514,21 +1546,18 @@ export async function claimWatches(names: string[], now = Date.now()): Promise<{
       claimed.push(structuredClone(w));
     }
     return { claimed, skipped, missing: names.filter((n) => !found.has(n)) };
-  });
+  }, { skipWrite: result => !result.claimed.length });
 }
 
-async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let next = 0;
-  const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
-    while (true) {
-      const i = next++;
-      if (i >= items.length) return;
-      out[i] = await fn(items[i]);
-    }
+// Claims are bounded to one worker wave. Wait for every write, even if a sibling fails.
+async function checkClaimed(watches: Watch[], opts: WatchCheckOptions): Promise<CheckOutcome[]> {
+  const batch = createOutcomeBatcher({ maxSize: watches.length, flushMs: 25 });
+  const results = await Promise.allSettled(watches.map(w => checkAndApply(w, opts, batch)));
+  await batch.flush();
+  return results.map(result => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
   });
-  await Promise.all(workers);
-  return out;
 }
 
 export type CheckManyResult = { checked: number; fired: CheckOutcome[]; errors: CheckOutcome[]; skipped: string[] };
@@ -1539,41 +1568,16 @@ export async function checkWatches(target: string, opts: WatchCheckOptions = {})
   const selected = target === "all" ? file.watches.filter((w) => w.enabled) : file.watches.filter((w) => w.name === target);
   if (!selected.length) throw new Error(target === "all" ? "no watchers" : `no watcher named ${target}`);
 
-  if (target !== "all") {
-    const claim = await claimWatches([selected[0].name], opts.now ?? Date.now());
-    if (claim.skipped.length)
-      throw new Error(`watch ${target} is already being checked; try again in a moment`);
-    const outcomes = await mapLimit(claim.claimed, 1, async (w) => {
-      try { return await checkAndApply(w, opts); }
-      catch (e: any) {
-        const failed = errorOutcome(w, opts.now ?? Date.now(), e?.message ?? String(e), !!e?.authExpired);
-        await applyOutcome(failed).catch(() => {});
-        return failed;
-      }
-    });
-    return {
-      checked: claim.claimed.length,
-      fired: outcomes.filter((o) => o.fired && !o.stale),
-      errors: outcomes.filter((o) => !o.ok && !o.stale),
-      skipped: claim.skipped,
-    };
-  }
-
   const skipped: string[] = [];
   const outcomes: CheckOutcome[] = [];
-  await mapLimit(selected.map((w) => w.name), 4, async (name) => {
-    const claim = await claimWatches([name], opts.now ?? Date.now());
-    if (claim.skipped.length) { skipped.push(...claim.skipped); return; }
-    const w = claim.claimed[0];
-    if (!w) return;
-    try {
-      outcomes.push(await checkAndApply(w, opts));
-    } catch (e: any) {
-      const failed = errorOutcome(w, opts.now ?? Date.now(), e?.message ?? String(e), !!e?.authExpired);
-      await applyOutcome(failed).catch(() => {});
-      outcomes.push(failed);
-    }
-  });
+  for (let i = 0; i < selected.length; i += 4) {
+    const names = selected.slice(i, i + 4).map(w => w.name);
+    const claim = await claimWatches(names, opts.now ?? Date.now(), target === "all");
+    if (target !== "all" && claim.skipped.length)
+      throw new Error(`watch ${target} is already being checked; try again in a moment`);
+    skipped.push(...claim.skipped, ...claim.missing);
+    outcomes.push(...await checkClaimed(claim.claimed, opts));
+  }
   return {
     checked: outcomes.length,
     fired: outcomes.filter((o) => o.fired && !o.stale),
@@ -1840,7 +1844,6 @@ export async function runExec(command: string, cwd: string, timeoutMs = 30_000, 
   }
   const useGroup = process.platform !== "win32";
   const graceMs = Math.min(1500, Math.max(150, Math.floor(timeoutMs / 4)));
-  const redact = (s: string) => s.replace(/(authorization|cookie|token|password|secret)\s*[:=]\s*(?:bearer\s+|basic\s+)?\S+/gi, "$1: [redacted]");
 
   await new Promise<void>((resolve, reject) => {
     let settled = false;
@@ -1848,18 +1851,13 @@ export async function runExec(command: string, cwd: string, timeoutMs = 30_000, 
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     const child = spawn(argv[0], argv.slice(1), {
       cwd, env, shell: false, windowsHide: true, detached: useGroup,
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: ["pipe", "ignore", "ignore"],
     });
-    let stderr = "";
-    child.stderr?.on("data", (d) => { if (stderr.length < 2048) stderr += String(d); });
-    child.stdout?.resume();
 
     const cleanup = () => {
       clearTimeout(timer);
       if (killTimer) { clearTimeout(killTimer); killTimer = undefined; }
       try { child.stdin?.destroy(); } catch { /* ignore */ }
-      try { child.stdout?.destroy(); } catch { /* ignore */ }
-      try { child.stderr?.destroy(); } catch { /* ignore */ }
     };
     const finish = (err?: Error) => {
       if (settled) return;
@@ -1890,21 +1888,15 @@ export async function runExec(command: string, cwd: string, timeoutMs = 30_000, 
         signalOwned("SIGKILL");
         finish(new Error(`exec timed out after ${timeoutMs} ms`));
       }, graceMs);
-      if (typeof killTimer.unref === "function") killTimer.unref();
     }, timeoutMs);
     if (typeof timer.unref === "function") timer.unref();
 
     child.once("error", (e) => finish(e instanceof Error ? e : new Error(String(e))));
     child.once("exit", (code, signal) => {
-      if (timedOut) {
-        finish(new Error(`exec timed out after ${timeoutMs} ms`));
-        return;
-      }
+      // The leader may exit on TERM while descendants still need the group KILL.
+      if (timedOut) return;
       if (code === 0) finish();
-      else {
-        const msg = redact(stderr.trim());
-        finish(new Error(`exec exited ${code ?? signal}${msg ? `: ${msg}` : ""}`));
-      }
+      else finish(new Error(`exec exited ${code ?? signal}: [redacted]`));
     });
   });
 }
@@ -2020,19 +2012,10 @@ export function startWatchScheduler(opts: SchedulerOptions = {}) {
       if (!acquireSchedulerLease(token)) return;
       const due = await claimDueWatches();
       if (!due.length) return;
-      let usedRender = false;
-      await mapLimit(due, 4, async (w) => {
-        if (needsBrowserRender(w) || w.extract.mode === "network") usedRender = true;
-        try {
-          await checkAndApply(w, {
-            render: opts.render,
-            renderContext: opts.renderContext,
-            compareImages: opts.compareImages,
-            reauth: opts.reauth,
-          });
-        } catch (e: any) { log(`${w.name}: ${e?.message ?? e}`); }
-      });
-      if (usedRender) opts.onIdleRenderDone?.();
+      try { await checkClaimed(due, opts); }
+      finally {
+        if (due.some(w => needsBrowserRender(w) || w.extract.mode === "network")) opts.onIdleRenderDone?.();
+      }
     } catch (e: any) {
       log(`scheduler: ${e?.message ?? e}`);
     } finally {
@@ -2089,6 +2072,7 @@ export async function runWatchForeground(opts: ForegroundOptions = {}): Promise<
   const leaseRenewal = setInterval(() => { if (ownsLease) acquireSchedulerLease(leaseToken, FOREGROUND_LEASE_MS, true); }, FOREGROUND_LEASE_MS / 4);
   leaseRenewal.unref();
   const show = (o: CheckOutcome) => {
+    if (o.stale) return;
     if (o.fired) {
       if (opts.json) stdout(JSON.stringify(publicOutcome(o)));
       else stdout(opts.format ? opts.format(o) : formatFire(o));
@@ -2117,17 +2101,8 @@ export async function runWatchForeground(opts: ForegroundOptions = {}): Promise<
       let due: Watch[] = [];
       try { due = await claimDueWatches(); }
       catch (e: any) { say(`watch: ${e?.message ?? e}`); }
-      for (const w of due) {
-        if (ac.signal.aborted) break;
-        try {
-          show(await checkAndApply(w, {
-            render: opts.render,
-            renderContext: opts.renderContext,
-            compareImages: opts.compareImages,
-            reauth: opts.reauth,
-          }));
-        } catch (e: any) { say(`watch ${w.name}: ${e?.message ?? e}`); }
-      }
+      try { for (const outcome of await checkClaimed(due, opts)) show(outcome); }
+      catch (e: any) { say(`watch: ${e?.message ?? e}`); }
       if (!ac.signal.aborted) await wait(opts.pollMs ?? 1000);
     }
     return 0;

@@ -480,6 +480,7 @@ export class Browser {
     });
     on("Page.navigatedWithinDocument", (p) => { if (!tab.mainFrame || p.frameId === tab.mainFrame) { tab.url = p.url; this.notifyTab(tab); } });
     on("Page.javascriptDialogOpening", async (p) => {
+      tab.cache = undefined;
       // Never let a dialog wedge the agent: accept by default (prompt gets its default text).
       // `--no-auto-dialog` leaves it open so the agent can inspect and answer it.
       if (this.opts.autoDialog === false) {
@@ -790,15 +791,22 @@ export class Browser {
     const tab = this.tab();
     await this.ensureLive(tab);
     if (this.pendingDialog) return `dialog pending: ${this.pendingDialog.type}: ${this.pendingDialog.message} — use mb dialog accept|dismiss`;
-    const ttl = opts.diff || opts.json || opts.full || opts.selector || opts.rootRef || opts.viewportOnly ? 0 : opts.cacheMs ?? snapshotCacheMs();
+    const ttl = opts.cacheMs ?? snapshotCacheMs();
+    const verify = !opts.full && !opts.selector && !opts.rootRef && !opts.viewportOnly && (ttl > 0 || opts.diff || opts.json);
     const sig = JSON.stringify([!!opts.interactive, opts.maxText ?? 80, opts.maxLines ?? DEFAULT_MAX_LINES, opts.compact ?? null, opts.maxInline ?? null, opts.maxProse ?? null, !!opts.viewportOnly, opts.selector ?? null, opts.rootRef ?? null]);
     let preVersion: string | undefined;
-    if (ttl > 0) {
-      preVersion = await this.docVersion();
-      if (preVersion !== undefined && tab.cache && tab.cache.sig === sig && !this.dialogs.length && Date.now() - tab.cache.at < ttl && preVersion === tab.cache.version) {
-        return tab.cache.text;
+    if (verify && !this.dialogs.length) {
+      const cached = tab.cache;
+      preVersion = await this.docVersion(cached?.version);
+      if (preVersion !== undefined && cached?.sig === sig && cached === tab.cache && tab.last && !this.dialogs.length && preVersion === cached.version
+          && (opts.diff || opts.json || Date.now() - cached.at < ttl)) {
+        const revision = tab.last.rev = ++tab.rev;
+        if (opts.diff) return opts.json ? JSON.stringify({ kind: "unchanged", revision }) : `unchanged rev ${revision}`;
+        if (opts.json) return JSON.stringify({ kind: "full", revision, tree: tab.last.lines.join("\n") });
+        return cached.text;
       }
     }
+    tab.cache = undefined;
 
     let roots: Set<number> | undefined;
     if (opts.rootRef) {
@@ -833,15 +841,19 @@ export class Browser {
     const prev = !opts.full && tab.last?.key === key ? tab.last : undefined;
     const rev = ++tab.rev;
     tab.last = { key, lines, rev };
+    if (preVersion !== undefined && !extra.length && await this.docVersion() === preVersion && tab.last?.rev === rev) {
+      tab.cache = { at: Date.now(), version: preVersion, sig, text: head + res.text };
+    }
     if (opts.diff && prev) {
       if (opts.json) {
         const change: TreeChange = treeChange(prev.lines, lines);
         if (change.deleteCount === 0 && change.lines.length === 0) {
           return JSON.stringify({ kind: "unchanged", revision: rev });
         }
-        if (change.lines.length < lines.length * 0.85) {
+        if (change.lines.length < lines.length) {
           const delta = JSON.stringify({ kind: "delta", baseRevision: prev.rev, revision: rev, treeChange: change });
-          if (delta.length < res.text.length * 0.7) return delta;
+          const full = JSON.stringify({ kind: "full", revision: rev, tree: res.text });
+          return Buffer.byteLength(delta) < Buffer.byteLength(full) * 0.7 ? delta : full;
         }
       } else {
         // Bound Myers edit distance so full-page churn bails in <1 ms instead of allocating tens of MB.
@@ -858,29 +870,26 @@ export class Browser {
       }
     }
     if (opts.json) return JSON.stringify({ kind: "full", revision: rev, tree: res.text });
-    const out = head + res.text;
-    if (ttl > 0 && preVersion !== undefined) {
-      const postVersion = await this.docVersion();
-      if (postVersion !== undefined && postVersion === preVersion) {
-        tab.cache = { at: Date.now(), version: postVersion, sig, text: out };
-      } else {
-        tab.cache = undefined;
-      }
-    }
-    return out;
+    return head + res.text;
   }
 
   /** Raw snapshot text with no header or diff bookkeeping (used by `diff url` and baseline diffs). */
   async snapshotText(opts: SnapshotOptions = {}): Promise<string> {
     const tab = this.tab();
+    tab.cache = undefined;
     return (await takeSnapshot(this.cdp, tab.sessionId, tab.refs, { ...opts, viewportSize: tab.viewport, docEpoch: tab.docEpoch }, tab.oopifs)).text;
   }
 
-  /** Cheap page fingerprint: URL, epoch, viewport, frames, and a MutationObserver + form/focus/scroll counter. */
-  private async docVersion(): Promise<string | undefined> {
+  /** CSSOM, nested documents and shadow trees can change without a document mutation. */
+  private async docVersion(candidate?: string): Promise<string | undefined> {
     const tab = this.tab();
+    if (tab.oopifs.size) return undefined;
+    const epoch = tab.docEpoch;
     try {
       const v = await this.evaluate(`
+        if (document.readyState !== 'complete' || document.styleSheets.length || document.adoptedStyleSheets.length
+            || document.querySelector('iframe,frame,object,embed,video,audio,svg') || document.getAnimations().length
+            || navigator.modelContext || window.modelContext) return null;
         if (!window.__monadObs) {
           const o = { n: 0, id: Math.random().toString(36).slice(2), mo: new MutationObserver(() => { o.n++; }) };
           o.mo.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
@@ -890,16 +899,26 @@ export class Browser {
           }
           window.__monadObs = o;
         }
-        const ae = document.activeElement;
-        const val = ae && "value" in ae ? String(ae.value ?? "").length : 0;
-        const chk = ae && "checked" in ae ? (ae.checked ? 1 : 0) : 0;
-        return location.href + "|" + window.__monadObs.id + "|" + window.__monadObs.n
-          + "|" + document.visibilityState + "|" + window.scrollX + "," + window.scrollY
-          + "|" + window.innerWidth + "x" + window.innerHeight
-          + "|" + document.querySelectorAll("iframe").length
-          + "|" + (ae ? ae.tagName : "") + ":" + val + ":" + chk;
+        const controls = Array.from(document.querySelectorAll('input,textarea,select,option'), e =>
+          [e.value, e.checked, e.indeterminate, e.selected, e.selectedIndex, e.validationMessage]);
+        return JSON.stringify([location.href, document.title, window.__monadObs.id, window.__monadObs.n,
+          document.visibilityState, scrollX, scrollY, innerWidth, innerHeight, devicePixelRatio, controls]);
       `);
-      return typeof v === "string" ? `${tab.docEpoch}|${tab.oopifs.size}|${v}` : undefined;
+      if (typeof v !== "string") return undefined;
+      const version = `${epoch}|${createHash("sha256").update(v).digest("hex")}`;
+      // Check for shadow roots on every possible hit, not on misses. Removing a host
+      // changes the document mutation counter, so a detached tree cannot be reused.
+      if (candidate !== version) return version;
+      // JS shadowRoot misses closed roots. Ignore Chrome's own form-control internals.
+      const { root } = await this.cdp.send("DOM.getDocument", { depth: -1, pierce: true }, tab.sessionId);
+      if (epoch !== tab.docEpoch || tab.oopifs.size) return undefined;
+      const pending = [root];
+      while (pending.length) {
+        const node = pending.pop();
+        if (node.shadowRoots?.some((r: any) => r.shadowRootType !== "user-agent")) return undefined;
+        for (const child of node.children ?? []) pending.push(child);
+      }
+      return version;
     } catch { return undefined; }
   }
 
@@ -943,6 +962,7 @@ export class Browser {
         }
       }
       if (pick !== undefined) {
+        tab.cache = undefined;
         tab.refs.byBackend.delete(elKey(ref.el));
         ref.el = top(pick);
         tab.refs.byBackend.set(elKey(ref.el), n);
