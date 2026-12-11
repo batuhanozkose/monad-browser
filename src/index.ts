@@ -29,4 +29,5 @@ export { rankSnapshotLines, type RankSnapshotOptions, type RankedSnapshotResult 
 export { runGuardedBatch, type GuardedStep, type GuardedStepResult, type GuardedBatchResult } from "./batch-run.js";
 export { recoverLocator, isDestructiveFingerprint, type LocatorFingerprint, type LocatorCandidate, type RecoveryResult } from "./locator-recovery.js";
 export { PhaseProfiler, explainWatch, type PhaseSpan, type ProfileSummary, type WatchExplanation } from "./profiler.js";
+export { FlightRecorder, redactFlightUrl, redactFlightText, type FlightEvent, type FlightEventKind } from "./flight-recorder.js";
 export { VERSION } from "./version.js";
