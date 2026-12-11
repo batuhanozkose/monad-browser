@@ -1225,20 +1225,32 @@ async function fetchWatchDetailed(w: Watch, opts: WatchCheckOptions = {}): Promi
             apiValidatedAt = undefined;
             fallbackReason = check.reason ?? "value-drift";
           }
-        } else if (candidateApiFailed && isPromoted) {
-          if (r.networkUrl && (!r.networkMethod || r.networkMethod.toUpperCase() === "GET")) {
-            // Re-discovered via live Chrome render (e.g. refreshed Bearer token after 401).
-            apiPromotionMatches = API_PROMOTION_REQUIRED;
-            apiValidatedAt = now;
-          } else {
+        } else if ((candidateApiFailed || !w.discoveredApiUrl) && r.networkUrl && (!r.networkMethod || r.networkMethod.toUpperCase() === "GET") && !w.script) {
+          // Verify newly discovered or refreshed GET endpoint with a real HTTP parity probe before promoting.
+          try {
+            const probeHeaders = { ...(r.networkHeaders ?? loadWatchApiHeaders(w.name)), ...attachCookie(r.networkUrl) };
+            const probe = await fetchBody(r.networkUrl, "application/json, text/plain;q=0.8, */*;q=0.5", { headers: probeHeaders });
+            const probeVal = w.extract.path ? truncateBytes(extractJson(probe.body, w.extract.path), MAX_VALUE_BYTES) : normalizeValue(probe.body);
+            const check = validateApiPromotion(val, probeVal, r.networkMethod ?? "GET");
+            if (check.promoted) {
+              apiPromotionMatches = API_PROMOTION_REQUIRED;
+              apiValidatedAt = now;
+            } else {
+              apiDemoted = true;
+              apiPromotionMatches = 0;
+              apiValidatedAt = undefined;
+              fallbackReason = check.reason ?? "value-drift";
+            }
+          } catch (e: any) {
             apiDemoted = true;
             apiPromotionMatches = 0;
             apiValidatedAt = undefined;
+            if (!fallbackReason) fallbackReason = e?.status === 401 || e?.status === 403 ? `http-${e.status}` : "api-http-error";
           }
-        } else if (!w.discoveredApiUrl && r.networkUrl && (!r.networkMethod || r.networkMethod.toUpperCase() === "GET")) {
-          // Endpoint discovered directly from the live Chrome render of this explicit network: watch.
-          apiPromotionMatches = API_PROMOTION_REQUIRED;
-          apiValidatedAt = now;
+        } else if (candidateApiFailed && isPromoted) {
+          apiDemoted = true;
+          apiPromotionMatches = 0;
+          apiValidatedAt = undefined;
         }
         return {
           value: val, tier: "render",
