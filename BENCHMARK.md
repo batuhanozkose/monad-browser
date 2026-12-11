@@ -181,3 +181,36 @@ Key root-cause fixes that drove v0.3.0:
 ## 5. Where monad still loses (historical 2026-10-09 cross-tool run)
 
 - **Fewer calls, more tokens on navigation tasks**: actions with `-s` return the new page, so navigation-heavy tasks read more tokens than agent-browser (which re-snapshots only on demand), while cutting total agent tool calls in half (12 vs 24). Use `--viewport` or omit `-s` when navigating through intermediate pages.
+
+
+## 6. v0.3.5 C11 Native CLI, Kernel Gates & Context Pool Evaluation (#22, #29)
+
+Measured on `darwin/arm64` (Node `v22.23.2`, C11 native thin client `bin/native/mb-darwin-arm64`) against a 100-product local loopback HTML fixture via `node bench/chrome-bench.mjs` and `npm run bench:gate`:
+
+### C11 Native CLI + Real Chrome (`bench/chrome-bench.mjs`, n=10)
+
+| Workload | p50 | p95 | Output | Notes |
+| --- | ---: | ---: | ---: | --- |
+| Cold `mb open` (launch daemon + Chrome) | 378.49 ms | – | – | single cold launch |
+| `mb snapshot --full` (100 products) | 9.96 ms | 18.41 ms | 6,688 B | full AX capture |
+| `mb snapshot --cache-ms 60000` (verified reuse) | **3.68 ms** | 12.25 ms | 6,688 B | **2.7× faster** than full |
+| `mb snapshot --focus "Product 50" --budget 120` | 8.85 ms | 9.99 ms | **499 B** | **13.4× smaller** payload |
+| `mb query .product --field title=h2 --field price=.price` | **1.75 ms** | 2.93 ms | 5,803 B | **5.7× faster** than full snapshot |
+| Warm `mb click #btn` | 37.31 ms | 45.93 ms | – | includes actionability + settle |
+
+### Opt-in Context Pool Evaluation (`MONAD_WARM_CONTEXTS=0` vs `2`, n=8)
+
+| Mode | p50 | p95 | Pool Hits | Process RSS | Decision |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `MONAD_WARM_CONTEXTS=0` (default) | 240.20 ms | 264.31 ms | – | 65.9 MB | **Keep disabled by default** |
+| `MONAD_WARM_CONTEXTS=2` (opt-in) | 241.94 ms | 255.28 ms | 8 / 8 | 70.9 MB (+5 MB) | Marginal p95 gain (~9 ms); navigation/settle dominates |
+
+Because `Target.createBrowserContext` is already sub-few-ms inside a warm Chrome process, prewarming does not materially improve `renderInContext` p50 and adds ~5 MB resident overhead. `ContextPool` remains strictly opt-in (`MONAD_WARM_CONTEXTS=0` by default) with verified cookie/storage isolation and clean shutdown draining.
+
+### Kernel Correctness Gates (`npm run bench:gate`, n=30 after 5 warmups)
+
+| Kernel | p50 | p95 | p99 | Peak Heap / RSS |
+| --- | ---: | ---: | ---: | --- |
+| `diff_2k_disjoint` | 0.142 ms | 0.264 ms | 0.304 ms | 6.2 / 50.2 MB |
+| `json_treeChange_2k_single_edit` | 0.024 ms | 0.040 ms | 0.056 ms | 6.0 / 51.3 MB |
+| `rank_snapshot_2k_budget_500` | 0.433 ms | 0.611 ms | 0.726 ms | 8.7 / 59.2 MB |
