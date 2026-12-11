@@ -75,6 +75,9 @@ export type Watch = {
   lastModified?: string;
   discoveredApiUrl?: string;
   discoveredApiMethod?: string;
+  apiPromotionMatches?: number;
+  apiValidatedAt?: number;
+  lastFallbackReason?: string;
   lastTier?: WatchTier;
   authExpired?: boolean;
   lastError?: string;
@@ -125,6 +128,9 @@ export type CheckOutcome = {
   visualDiffRatio?: number;
   suppressedBy?: "confirm" | "cooldown";
   fallbackReason?: string;
+  apiPromotionMatches?: number;
+  apiValidatedAt?: number;
+  apiDemoted?: boolean;
   nextCheckAt: number;
   backoffMs: number;
   retryAfterMs?: number;
@@ -702,6 +708,9 @@ function normalizeWatch(raw: any): Watch | undefined {
     lastModified: typeof raw.lastModified === "string" ? raw.lastModified : undefined,
     discoveredApiUrl: typeof raw.discoveredApiUrl === "string" ? raw.discoveredApiUrl : undefined,
     discoveredApiMethod: typeof raw.discoveredApiMethod === "string" ? raw.discoveredApiMethod : undefined,
+    apiPromotionMatches: Number.isFinite(raw.apiPromotionMatches) ? Math.max(0, Math.round(Number(raw.apiPromotionMatches))) : undefined,
+    apiValidatedAt: Number.isFinite(raw.apiValidatedAt) ? Number(raw.apiValidatedAt) : undefined,
+    lastFallbackReason: typeof raw.lastFallbackReason === "string" ? raw.lastFallbackReason : undefined,
     lastTier: typeof raw.lastTier === "string" ? raw.lastTier as WatchTier : undefined,
     authExpired: !!raw.authExpired || undefined,
     lastError: typeof raw.lastError === "string" ? raw.lastError : undefined,
@@ -1086,6 +1095,9 @@ type FetchResult = {
   visualBase64?: string;
   visualDiffRatio?: number;
   fallbackReason?: string;
+  apiPromotionMatches?: number;
+  apiValidatedAt?: number;
+  apiDemoted?: boolean;
 };
 
 /** Validate whether a discovered API response matches the rendered reference value for safe Tier 2 replay (#20). */
@@ -1116,28 +1128,42 @@ async function fetchWatchDetailed(w: Watch, opts: WatchCheckOptions = {}): Promi
 
   // Tier 2: Network API watch — try previously discovered JSON API over direct authenticated HTTP first (~50ms, 0 MB Chrome)!
   // Works even when --render is set (unless a custom --script must run in-browser), using encrypted captured SPA auth headers + cookies.
+  const API_PROMOTION_REQUIRED = 2;
+  const API_REVALIDATE_MS = 60 * 60 * 1000;
+  const now = opts.now ?? Date.now();
   let fallbackReason: string | undefined;
+  let candidateApiValue: string | undefined;
+  let candidateApiFailed = false;
   const methodOk = !w.discoveredApiMethod || w.discoveredApiMethod.toUpperCase() === "GET";
+  const isPromoted = (w.apiPromotionMatches ?? 0) >= API_PROMOTION_REQUIRED;
+  const revalidationDue = !w.apiValidatedAt || (now - w.apiValidatedAt) >= API_REVALIDATE_MS;
+
   if (w.kind === "page" && w.extract.mode === "network" && w.discoveredApiUrl) {
     if (w.script) fallbackReason = "scripted";
     else if (!methodOk) fallbackReason = "non-get";
   }
+
   if (w.kind === "page" && w.extract.mode === "network" && w.discoveredApiUrl && methodOk && !w.script) {
     try {
       const capturedHeaders = loadWatchApiHeaders(w.name);
       const mergedHeaders = { ...capturedHeaders, ...attachCookie(w.discoveredApiUrl) };
       const res = await fetchBody(w.discoveredApiUrl, "application/json, text/plain;q=0.8, */*;q=0.5", {
         headers: mergedHeaders,
-        etag: w.etag,
-        lastModified: w.lastModified,
+        etag: isPromoted && !revalidationDue ? w.etag : undefined,
+        lastModified: isPromoted && !revalidationDue ? w.lastModified : undefined,
       });
-      if (res.notModified) {
+      if (res.notModified && isPromoted && !revalidationDue) {
         return { value: w.lastValue, tier: "http-304", unchanged304: true, etag: res.etag, lastModified: res.lastModified };
       }
       const val = w.extract.path ? truncateBytes(extractJson(res.body, w.extract.path), MAX_VALUE_BYTES) : normalizeValue(res.body);
-      return { value: val, tier: "api-http", etag: res.etag, lastModified: res.lastModified };
+      if (isPromoted && !revalidationDue) {
+        return { value: val, tier: "api-http", etag: res.etag, lastModified: res.lastModified };
+      }
+      // Unvalidated or revalidation-due endpoint: compare against rendered reference below before trusting.
+      candidateApiValue = val;
     } catch (e: any) {
-      fallbackReason = e?.status === 401 || e?.status === 403 ? `http-${e.status}` : "api-http-error";
+      candidateApiFailed = true;
+      fallbackReason = e?.status === 401 || e?.status === 403 ? `http-${e.status}` : (e?.message?.includes("not found") ? "schema-drift" : "api-http-error");
       // Fall through to Tier 3 isolated Chrome render to refresh Bearer tokens / rediscover via full page!
     }
   }
@@ -1184,10 +1210,35 @@ async function fetchWatchDetailed(w: Watch, opts: WatchCheckOptions = {}): Promi
       if (w.extract.mode === "network") {
         const body = r.networkBody ?? "";
         const val = w.extract.path ? truncateBytes(extractJson(body, w.extract.path), MAX_VALUE_BYTES) : normalizeValue(body);
+        let apiPromotionMatches = w.apiPromotionMatches ?? 0;
+        let apiValidatedAt = w.apiValidatedAt;
+        let apiDemoted = false;
+        if (candidateApiValue !== undefined) {
+          const check = validateApiPromotion(val, candidateApiValue, w.discoveredApiMethod ?? "GET");
+          if (check.promoted) {
+            apiPromotionMatches += 1;
+            apiValidatedAt = now;
+            if (!fallbackReason) fallbackReason = isPromoted ? "revalidated" : "promotion-pending";
+          } else {
+            apiDemoted = true;
+            apiPromotionMatches = 0;
+            apiValidatedAt = undefined;
+            fallbackReason = check.reason ?? "value-drift";
+          }
+        } else if (candidateApiFailed && isPromoted) {
+          apiDemoted = true;
+          apiPromotionMatches = 0;
+          apiValidatedAt = undefined;
+        }
         return {
           value: val, tier: "render",
-          discoveredApiUrl: r.networkUrl, discoveredApiMethod: r.networkMethod,
+          discoveredApiUrl: apiDemoted ? undefined : (r.networkUrl ?? w.discoveredApiUrl),
+          discoveredApiMethod: apiDemoted ? undefined : (r.networkMethod ?? w.discoveredApiMethod),
           discoveredApiHeaders: r.networkHeaders,
+          fallbackReason,
+          apiPromotionMatches,
+          apiValidatedAt,
+          apiDemoted,
         };
       }
       if (w.extract.mode === "css" || w.extract.mode === "js" || w.extract.mode === "snapshot") {
@@ -1206,9 +1257,34 @@ async function fetchWatchDetailed(w: Watch, opts: WatchCheckOptions = {}): Promi
     if (!opts.render) throw new WatchFetchError("this watcher needs --render, but no browser is available");
     const html = await opts.render(w.source);
     if (!html.trim()) throw new WatchFetchError("rendered page is empty");
-    if (w.extract.mode === "css") return { value: normalizeValue(extractCss(html, w.extract.selector!)), tier: "render" };
-    if (w.extract.mode === "json") return { value: truncateBytes(extractJson(html, w.extract.path!), MAX_VALUE_BYTES), tier: "render" };
-    return { value: normalizeValue(extractText(html, "text/html")), tier: "render" };
+    let renderedVal: string;
+    if (w.extract.mode === "css") renderedVal = normalizeValue(extractCss(html, w.extract.selector!));
+    else if (w.extract.mode === "json") renderedVal = truncateBytes(extractJson(html, w.extract.path!), MAX_VALUE_BYTES);
+    else renderedVal = normalizeValue(extractText(html, "text/html"));
+    let apiPromotionMatches = w.apiPromotionMatches ?? 0;
+    let apiValidatedAt = w.apiValidatedAt;
+    let apiDemoted = false;
+    if (w.extract.mode === "network") {
+      if (candidateApiValue !== undefined) {
+        const check = validateApiPromotion(renderedVal, candidateApiValue, w.discoveredApiMethod ?? "GET");
+        if (check.promoted) {
+          apiPromotionMatches += 1;
+          apiValidatedAt = now;
+          if (!fallbackReason) fallbackReason = isPromoted ? "revalidated" : "promotion-pending";
+        } else {
+          apiDemoted = true;
+          apiPromotionMatches = 0;
+          apiValidatedAt = undefined;
+          fallbackReason = check.reason ?? "value-drift";
+        }
+      } else if (candidateApiFailed && isPromoted) {
+        apiDemoted = true;
+        apiPromotionMatches = 0;
+        apiValidatedAt = undefined;
+      }
+      return { value: renderedVal, tier: "render", fallbackReason, apiPromotionMatches, apiValidatedAt, apiDemoted };
+    }
+    return { value: renderedVal, tier: "render", fallbackReason };
   }
 
   // Tier 1: Direct authenticated HTTP + ETag / Last-Modified conditional request (zero Chrome!)
@@ -1324,6 +1400,9 @@ export async function checkWatch(w: Watch, opts: WatchCheckOptions = {}): Promis
       reauthenticated,
       suppressedBy,
       fallbackReason: res.fallbackReason,
+      apiPromotionMatches: res.apiPromotionMatches,
+      apiValidatedAt: res.apiValidatedAt,
+      apiDemoted: res.apiDemoted,
       nextCheckAt: at + w.everySeconds * 1000, backoffMs: 0,
       watchId: w.id, attemptToken: w.attemptToken, configVersion: w.configVersion,
     };
@@ -1384,8 +1463,18 @@ function applyOutcomeInLock(w: Watch, outcome: CheckOutcome): Watch | undefined 
   w.lastTier = outcome.tier;
   if (outcome.etag !== undefined) w.etag = outcome.etag;
   if (outcome.lastModified !== undefined) w.lastModified = outcome.lastModified;
-  if (outcome.discoveredApiUrl) w.discoveredApiUrl = outcome.discoveredApiUrl;
-  if (outcome.discoveredApiMethod) w.discoveredApiMethod = outcome.discoveredApiMethod;
+  if (outcome.apiDemoted) {
+    w.discoveredApiUrl = undefined;
+    w.discoveredApiMethod = undefined;
+    w.apiPromotionMatches = 0;
+    w.apiValidatedAt = undefined;
+  } else {
+    if (outcome.discoveredApiUrl) w.discoveredApiUrl = outcome.discoveredApiUrl;
+    if (outcome.discoveredApiMethod) w.discoveredApiMethod = outcome.discoveredApiMethod;
+    if (outcome.apiPromotionMatches !== undefined) w.apiPromotionMatches = outcome.apiPromotionMatches;
+    if (outcome.apiValidatedAt !== undefined) w.apiValidatedAt = outcome.apiValidatedAt;
+  }
+  w.lastFallbackReason = outcome.fallbackReason;
   if (outcome.suppressedBy === "confirm") {
     w.pendingStreak = (w.pendingStreak ?? 0) + 1;
   } else if (outcome.fired || !outcome.changed) {
@@ -2164,6 +2253,7 @@ export function publicOutcome(o: CheckOutcome) {
     at: iso(o.at), fired: o.fired, changed: o.changed, diff: o.diff,
     previous: o.previous, next: o.next, error: o.error ?? null,
     authExpired: !!o.authExpired, tier: o.tier ?? null,
+    fallbackReason: o.fallbackReason ?? null,
     nextCheckAt: iso(o.nextCheckAt),
   };
 }
@@ -2180,6 +2270,8 @@ export function publicWatch(w: Watch) {
     exec: !!w.exec, notify: w.notify, notifyFormat: w.notifyFormat ?? "auto", enabled: w.enabled,
     lastTier: w.lastTier ?? null, authExpired: !!w.authExpired,
     discoveredApiUrl: w.discoveredApiUrl ?? null,
+    apiPromotionMatches: w.apiPromotionMatches ?? 0,
+    lastFallbackReason: w.lastFallbackReason ?? null,
     createdAt: iso(w.createdAt), updatedAt: iso(w.updatedAt),
     lastCheckAt: w.lastCheckAt ? iso(w.lastCheckAt) : null,
     nextCheckAt: iso(w.nextCheckAt),

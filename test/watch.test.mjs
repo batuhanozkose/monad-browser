@@ -607,3 +607,69 @@ test("validateApiPromotion enforces read-only GET and normalized value parity (#
   assert.deepEqual(validateApiPromotion("In Stock", "In Stock", "POST"), { promoted: false, reason: "non-get" });
   assert.deepEqual(validateApiPromotion("In Stock", "Out of Stock", "GET"), { promoted: false, reason: "value-drift" });
 });
+
+
+test("checkWatch validates API promotion via loopback HTTP, demotes on drift, and exposes fallbackReason (#20)", async () => {
+  const { createServer } = await import("node:http");
+  const { checkWatch } = await import("../dist/watch.js");
+  let mode = "drift";
+  const srv = createServer((req, res) => {
+    if (mode === "403") {
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end('{"error":"forbidden"}');
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(mode === "drift" ? '{"price":999}' : '{"price":10}');
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const { port } = srv.address();
+  const apiUrl = `http://127.0.0.1:${port}/api/price`;
+  try {
+    const baseWatch = {
+      name: "net-w", kind: "page", source: `http://127.0.0.1:${port}/page`,
+      extract: { mode: "network", path: "price", networkPattern: "/api/price" },
+      condition: { op: "changed" }, everySeconds: 60, render: false, notify: false,
+      cwd: ".", enabled: true, createdAt: 0, updatedAt: 0, nextCheckAt: 0,
+      lastValue: "10", lastHash: hashValue("10"), consecutiveErrors: 0, totalFires: 0, events: [],
+      discoveredApiUrl: apiUrl, discoveredApiMethod: "GET",
+    };
+    let renders = 0;
+    const render = async () => { renders++; return "10"; };
+
+    // 1. Unvalidated API returning 999 while rendered value is 10 -> must NOT fire, must demote with value-drift
+    mode = "drift";
+    const oDrift = await checkWatch(baseWatch, { render, now: 1000 });
+    assert.equal(oDrift.tier, "render");
+    assert.equal(oDrift.next, "10");
+    assert.equal(oDrift.fired, false);
+    assert.equal(oDrift.apiDemoted, true);
+    assert.equal(oDrift.fallbackReason, "value-drift");
+    assert.equal(publicOutcome(oDrift).fallbackReason, "value-drift");
+    assert.equal(renders, 1);
+
+    // 2. Two consecutive parity matches promote to Tier 2 api-http on 3rd check
+    mode = "match";
+    const o1 = await checkWatch(baseWatch, { render, now: 2000 });
+    assert.equal(o1.tier, "render");
+    assert.equal(o1.apiPromotionMatches, 1);
+    const o2 = await checkWatch({ ...baseWatch, apiPromotionMatches: o1.apiPromotionMatches, apiValidatedAt: o1.apiValidatedAt }, { render, now: 3000 });
+    assert.equal(o2.tier, "render");
+    assert.equal(o2.apiPromotionMatches, 2);
+
+    const beforeApiRenders = renders;
+    const o3 = await checkWatch({ ...baseWatch, apiPromotionMatches: 2, apiValidatedAt: 3000 }, { render, now: 4000 });
+    assert.equal(o3.tier, "api-http");
+    assert.equal(renders, beforeApiRenders, "promoted Tier 2 skips Chrome render");
+
+    // 3. Promoted endpoint returning 403 falls back to render and surfaces http-403
+    mode = "403";
+    const o403 = await checkWatch({ ...baseWatch, apiPromotionMatches: 2, apiValidatedAt: 3000 }, { render, now: 5000 });
+    assert.equal(o403.tier, "render");
+    assert.equal(o403.fallbackReason, "http-403");
+    assert.equal(publicOutcome(o403).fallbackReason, "http-403");
+    assert.equal(o403.apiDemoted, true);
+  } finally {
+    await new Promise((r) => srv.close(r));
+  }
+});
