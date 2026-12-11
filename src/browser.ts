@@ -8,6 +8,7 @@ import { renderDiff, treeChange, matchGlob, type TreeChange } from "./diff.js";
 import { ActionError } from "./errors.js";
 import { takeSnapshot, newRefTable, elKey, DEFAULT_MAX_LINES, type El, type RefTable, type SnapshotOptions } from "./snapshot.js";
 import { SnapshotIndex, type SnapshotIndexStats } from "./snapshot-index.js";
+import { ObserveHub, type ObserveEvent } from "./observe.js";
 import { modifierBit, modifierKeyName, resolveKey } from "./keys.js";
 import { VERSION } from "./version.js";
 
@@ -880,6 +881,38 @@ export class Browser {
   /** Current tab's bounded AX SnapshotIndex stats (#19). */
   snapshotIndexStats(): SnapshotIndexStats {
     return this.tab().axIndex.stats();
+  }
+
+  /** Observe scoped selector/page text changes via ObserveHub (#21). */
+  async observe(opts: { selector?: string; count?: number; intervalMs?: number; timeoutMs?: number } = {}): Promise<ObserveEvent<string>[]> {
+    const tab = this.tab();
+    await this.ensureLive(tab);
+    const selector = opts.selector?.trim() || "";
+    const targetCount = Math.max(1, Math.floor(opts.count ?? 2));
+    const intervalMs = Math.max(25, Math.floor(opts.intervalMs ?? 150));
+    const timeoutMs = Math.max(100, Math.floor(opts.timeoutMs ?? 5000));
+    const topic = `${tab.targetId}:${selector || "body"}`;
+    const hub = new ObserveHub<string>();
+    const collected: ObserveEvent<string>[] = [];
+    const sub = hub.subscribe(topic, (ev) => { collected.push(ev); });
+    const deadline = Date.now() + timeoutMs;
+    const expr = selector
+      ? `(() => { const el = document.querySelector(${JSON.stringify(selector)}); return el ? (el.innerText ?? el.textContent ?? "").trim() : ""; })()`
+      : `(() => (document.body?.innerText ?? "").trim())()`;
+    try {
+      while (collected.length < targetCount && Date.now() <= deadline) {
+        const val = String((await this.evaluate(expr)) ?? "");
+        hub.publish(topic, val);
+        if (collected.length >= targetCount) break;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await sleep(Math.min(intervalMs, remaining));
+      }
+      return collected;
+    } finally {
+      sub.unsubscribe();
+      hub.clear();
+    }
   }
 
   /** Raw snapshot text with no header or diff bookkeeping (used by `diff url` and baseline diffs). */

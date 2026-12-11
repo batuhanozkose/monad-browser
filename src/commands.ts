@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import type { Browser } from "./browser.js";
 import { matchGlob, renderDiff } from "./diff.js";
+import { formatObserveJsonl } from "./observe.js";
 import { filterSections, htmlToText, outlineMarkdown } from "./read.js";
 import { DEFAULT_MAX_LINES } from "./snapshot.js";
 import { runScript, RUN_HELP } from "./run.js";
@@ -574,6 +575,19 @@ export const COMMANDS: Record<string, Cmd> = {
       if (sub === "accept") { await b.dialogAccept(args[1]); return "ok accepted"; }
       if (sub === "dismiss") { await b.dialogDismiss(); return "ok dismissed"; }
       throw new Error(`usage: ${this.usage}`);
+    },
+  },
+  observe: {
+    usage: "observe [--selector CSS] [--count N] [--interval MS] [--timeout MS] [--jsonl]",
+    async run(ctx, _args, flags) {
+      const events = await ctx.browser.observe({
+        selector: typeof flags.selector === "string" ? flags.selector : undefined,
+        count: flags.count !== undefined ? Number(flags.count) : 2,
+        intervalMs: flags.interval !== undefined ? Number(flags.interval) : 150,
+        timeoutMs: flags.timeout !== undefined ? Number(flags.timeout) : 5000,
+      });
+      if (flags.jsonl) return events.map((e) => formatObserveJsonl(e)).join("").trimEnd();
+      return events.map((e) => `[rev ${e.revision} ${e.kind}] ${e.value}`).join("\n");
     },
   },
   diff: {
