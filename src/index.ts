@@ -3,6 +3,7 @@ export { Browser, sleep, isHostAllowed, type BrowserOptions, type SavedState, ty
 export { CDP, CDPError } from "./cdp.js";
 export { ActionError, type ActionErrorCode } from "./errors.js";
 export { takeSnapshot, newRefTable, type SnapshotOptions, type RefTable, type El } from "./snapshot.js";
+export { SnapshotIndex, type IndexedAXNode, type SnapshotIndexStats } from "./snapshot-index.js";
 export { diffLines, renderDiff, treeChange, applyTreeChange, matchGlob, type TreeChange } from "./diff.js";
 export { findChrome, chromeCandidates, launchChrome, resolveCdpEndpoint } from "./chrome.js";
 export { installBrowser, findInstalledBrowser } from "./install.js";
