@@ -792,9 +792,12 @@ export class Browser {
     if (this.pendingDialog) return `dialog pending: ${this.pendingDialog.type}: ${this.pendingDialog.message} — use mb dialog accept|dismiss`;
     const ttl = opts.diff || opts.json || opts.full || opts.selector || opts.rootRef || opts.viewportOnly ? 0 : opts.cacheMs ?? snapshotCacheMs();
     const sig = JSON.stringify([!!opts.interactive, opts.maxText ?? 80, opts.maxLines ?? DEFAULT_MAX_LINES, opts.compact ?? null, opts.maxInline ?? null, opts.maxProse ?? null, !!opts.viewportOnly, opts.selector ?? null, opts.rootRef ?? null]);
-    if (ttl > 0 && tab.cache && tab.cache.sig === sig && !this.dialogs.length && Date.now() - tab.cache.at < ttl) {
-      const version = await this.docVersion();
-      if (version !== undefined && version === tab.cache.version) return tab.cache.text;
+    let preVersion: string | undefined;
+    if (ttl > 0) {
+      preVersion = await this.docVersion();
+      if (preVersion !== undefined && tab.cache && tab.cache.sig === sig && !this.dialogs.length && Date.now() - tab.cache.at < ttl && preVersion === tab.cache.version) {
+        return tab.cache.text;
+      }
     }
 
     let roots: Set<number> | undefined;
@@ -856,9 +859,13 @@ export class Browser {
     }
     if (opts.json) return JSON.stringify({ kind: "full", revision: rev, tree: res.text });
     const out = head + res.text;
-    if (ttl > 0) {
-      const version = await this.docVersion();
-      if (version !== undefined) tab.cache = { at: Date.now(), version, sig, text: out };
+    if (ttl > 0 && preVersion !== undefined) {
+      const postVersion = await this.docVersion();
+      if (postVersion !== undefined && postVersion === preVersion) {
+        tab.cache = { at: Date.now(), version: postVersion, sig, text: out };
+      } else {
+        tab.cache = undefined;
+      }
     }
     return out;
   }
@@ -869,18 +876,30 @@ export class Browser {
     return (await takeSnapshot(this.cdp, tab.sessionId, tab.refs, { ...opts, viewportSize: tab.viewport, docEpoch: tab.docEpoch }, tab.oopifs)).text;
   }
 
-  /** Cheap page fingerprint: the URL plus a MutationObserver counter installed once per document. */
+  /** Cheap page fingerprint: URL, epoch, viewport, frames, and a MutationObserver + form/focus/scroll counter. */
   private async docVersion(): Promise<string | undefined> {
+    const tab = this.tab();
     try {
       const v = await this.evaluate(`
         if (!window.__monadObs) {
           const o = { n: 0, id: Math.random().toString(36).slice(2), mo: new MutationObserver(() => { o.n++; }) };
           o.mo.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+          const bump = () => { o.n++; };
+          for (const ev of ["input", "change", "focus", "blur", "scroll", "resize", "visibilitychange"]) {
+            window.addEventListener(ev, bump, { capture: true, passive: true });
+          }
           window.__monadObs = o;
         }
-        return location.href + "|" + window.__monadObs.id + "|" + window.__monadObs.n;
+        const ae = document.activeElement;
+        const val = ae && "value" in ae ? String(ae.value ?? "").length : 0;
+        const chk = ae && "checked" in ae ? (ae.checked ? 1 : 0) : 0;
+        return location.href + "|" + window.__monadObs.id + "|" + window.__monadObs.n
+          + "|" + document.visibilityState + "|" + window.scrollX + "," + window.scrollY
+          + "|" + window.innerWidth + "x" + window.innerHeight
+          + "|" + document.querySelectorAll("iframe").length
+          + "|" + (ae ? ae.tagName : "") + ":" + val + ":" + chk;
       `);
-      return typeof v === "string" ? v : undefined;
+      return typeof v === "string" ? `${tab.docEpoch}|${tab.oopifs.size}|${v}` : undefined;
     } catch { return undefined; }
   }
 
