@@ -76,13 +76,12 @@ test("Browser.snapshot populates and resets per-tab SnapshotIndex across navigat
     assert.ok(st1.nodeCount > 0, "real Chrome AX tree indexed");
     assert.equal(st1.fullCaptures, 1);
 
-    // Mutate button text in real Chrome, mark dirty, and exercise Accessibility.getPartialAXTree -> patchSubtree
-    const btnEl = await b.resolve("button");
-    await b.evaluate(`document.querySelector('button').textContent = 'Clicked!'`);
-    b.markAXNodeDirty(btnEl.bid);
-    const patchedCount = await b.patchDirtyAXSubtrees();
-    assert.ok(patchedCount >= 1, "dirty AX subtree patched incrementally via CDP getPartialAXTree");
-    assert.ok(b.snapshotIndexStats().incrementalPatches >= 1);
+    // Mutate button aria-label in real Chrome and verify incremental CDP getPartialAXTree patch
+    await b.evaluate(`document.querySelector('button').setAttribute('aria-label', 'Clicked!')`);
+    await new Promise((r) => setTimeout(r, 30));
+    const snapPatched = await b.snapshot();
+    assert.ok(snapPatched.includes("Clicked!"));
+    assert.ok(b.snapshotIndexStats().incrementalPatches >= 1, "dirty AX subtree patched incrementally via CDP getPartialAXTree");
 
     // Navigate resets epoch and re-indexes cleanly
     await b.goto("data:text/html,<h1>Second</h1><input aria-label='Name' value='ok'>");
@@ -95,6 +94,59 @@ test("Browser.snapshot populates and resets per-tab SnapshotIndex across navigat
     const st2 = b.snapshotIndexStats();
     assert.equal(st2.fullDirty, false);
     assert.equal(st2.epoch, afterNav.epoch);
+  } finally {
+    await b.close();
+  }
+});
+
+
+test("Browser.snapshot serves supported local aria-label edit via Accessibility.getPartialAXTree with ZERO getFullAXTree calls (#19)", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const { dirname, join } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const here = dirname(fileURLToPath(import.meta.url));
+  const manyUrl = pathToFileURL(join(here, "fixtures", "many.html")).href;
+
+  const b = new Browser({ headless: true });
+  await b.start();
+  try {
+    await b.goto(manyUrl);
+    const baseline = await b.snapshot();
+    assert.ok(baseline.includes("Many"));
+
+    // Instrument CDP send() to count Accessibility.*AXTree calls during the local edit
+    const axCalls = [];
+    const origSend = b.cdp.send.bind(b.cdp);
+    b.cdp.send = (method, params, sid) => {
+      if (typeof method === "string" && method.includes("AXTree")) axCalls.push(method);
+      return origSend(method, params, sid);
+    };
+
+    // Exact Chrome reproduction from review (NO manual markAXNodeDirty!)
+    await b.evaluate(`document.querySelector('input').setAttribute('aria-label', 'Changed')`);
+    // Allow CDP DOM.attributeModified event to arrive
+    await new Promise((r) => setTimeout(r, 30));
+
+    const diffOut = await b.snapshot({ diff: true });
+    assert.ok(diffOut.includes("Changed"), `expected 'Changed' in incremental diff output, got:\n${diffOut}`);
+    assert.equal(axCalls.filter((m) => m === "Accessibility.getFullAXTree").length, 0, `expected ZERO getFullAXTree calls, saw: ${JSON.stringify(axCalls)}`);
+    assert.ok(axCalls.includes("Accessibility.getPartialAXTree"), `expected getPartialAXTree call, saw: ${JSON.stringify(axCalls)}`);
+
+    // Compare incrementally patched full output against forced --full oracle
+    const fullCalls = [];
+    axCalls.length = 0;
+    const forcedFull = await b.snapshot({ full: true });
+    fullCalls.push(...axCalls);
+    assert.ok(forcedFull.includes("Changed"));
+    assert.ok(fullCalls.includes("Accessibility.getFullAXTree"), "--full always invokes full capture oracle");
+
+    // Child removal safely falls back to full capture (no stale data)
+    axCalls.length = 0;
+    await b.evaluate(`document.querySelector('input').remove()`);
+    await new Promise((r) => setTimeout(r, 30));
+    const afterRemove = await b.snapshot();
+    assert.ok(!afterRemove.includes("Changed"), "removed input must not linger as stale data");
+    assert.ok(axCalls.includes("Accessibility.getFullAXTree"), "child removal falls back safely to full capture");
   } finally {
     await b.close();
   }

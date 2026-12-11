@@ -430,19 +430,43 @@ async function takeFastViewportSnapshot(
   return { text: lines.join("\n"), refCount, lines: lines.length };
 }
 
+export type CapturedSnapshotDoc = {
+  main: Doc;
+  frames: Map<string, Doc>;
+  epoch: number;
+};
+
+/**
+ * Merge a single-node Accessibility.getPartialAXTree update into a captured Doc without deleting descendants.
+ * Returns false if the node is missing, its ignored state flipped, or full rebuild is safer (#19).
+ */
+export function patchCapturedDocNode(doc: CapturedSnapshotDoc, backendDOMNodeId: number, partialNodes: AXNode[]): boolean {
+  const existing = doc.main.nodes.find((n) => n.backendDOMNodeId === backendDOMNodeId);
+  if (!existing) return false;
+  const fresh = partialNodes.find((n) => n.backendDOMNodeId === backendDOMNodeId);
+  if (!fresh) return false;
+  // If ignored/structural visibility flipped, fall back to full rebuild to stay exact.
+  if (!!existing.ignored !== !!fresh.ignored) return false;
+  existing.role = fresh.role;
+  existing.name = fresh.name;
+  existing.value = fresh.value;
+  existing.properties = fresh.properties;
+  return true;
+}
+
 export async function takeSnapshot(
   cdp: CDP,
   sessionId: string,
   refs: RefTable,
   opts: SnapshotOptions = {},
   oopifs = new Map<string, string>(),
-): Promise<{ text: string; refCount: number; lines: number }> {
+): Promise<{ text: string; refCount: number; lines: number; doc?: CapturedSnapshotDoc }> {
   if (opts.viewportOnly && !opts.roots?.size) {
     const fast = await takeFastViewportSnapshot(cdp, sessionId, refs, opts);
     if (fast) return fast;
   }
-  const maxText = opts.maxText ?? 80;
   const { main, frames } = await loadDocs(cdp, sessionId, oopifs, opts.viewportSize);
+  const capturedDoc: CapturedSnapshotDoc = { main, frames, epoch: opts.docEpoch ?? 0 };
   if (opts.axIndex) {
     opts.axIndex.ingestFull(opts.docEpoch ?? 0, main.nodes.map((n) => ({
       nodeId: n.nodeId,
@@ -455,6 +479,18 @@ export async function takeSnapshot(
       ignored: n.ignored,
     })));
   }
+  const rendered = renderSnapshotDoc(capturedDoc, refs, opts);
+  return { ...rendered, doc: capturedDoc };
+}
+
+/** Render a captured (or incrementally patched) Doc through the exact same formatting & ref logic (#19). */
+export function renderSnapshotDoc(
+  capturedDoc: CapturedSnapshotDoc,
+  refs: RefTable,
+  opts: SnapshotOptions = {},
+): { text: string; refCount: number; lines: number } {
+  const maxText = opts.maxText ?? 80;
+  const { main, frames } = capturedDoc;
   let { byId, dom, sid: curSid, owner: curOwner } = main;
   const root = main.nodes.find((n) => !n.parentId) ?? main.nodes[0];
   const lines: string[] = [];

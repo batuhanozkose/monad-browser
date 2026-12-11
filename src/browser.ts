@@ -6,7 +6,7 @@ import { CDP } from "./cdp.js";
 import { launchChrome, resolveCdpEndpoint, cleanupProfile, killChrome, type LaunchedChrome } from "./chrome.js";
 import { renderDiff, treeChange, matchGlob, type TreeChange } from "./diff.js";
 import { ActionError } from "./errors.js";
-import { takeSnapshot, newRefTable, elKey, DEFAULT_MAX_LINES, type El, type RefTable, type SnapshotOptions } from "./snapshot.js";
+import { takeSnapshot, renderSnapshotDoc, patchCapturedDocNode, newRefTable, elKey, DEFAULT_MAX_LINES, type El, type RefTable, type SnapshotOptions, type CapturedSnapshotDoc } from "./snapshot.js";
 import { SnapshotIndex, type SnapshotIndexStats } from "./snapshot-index.js";
 import { ObserveHub, type ObserveEvent } from "./observe.js";
 import { ContextPool, type ContextPoolStats } from "./context-pool.js";
@@ -102,6 +102,10 @@ type Tab = {
   fetchEnabled: boolean; // Fetch domain is enabled only while block types, routes, or domain allowlist exist
   cache?: { at: number; version: string; sig: string; text: string };
   axIndex: SnapshotIndex;
+  lastDoc?: CapturedSnapshotDoc;
+  domNodeToBackend: Map<number, number>;
+  dirtyBackendIds: Set<number>;
+  dirtyFullRebuild: boolean;
   unsubs: (() => void)[];
   waiters: Set<() => void>;
   userOwned?: boolean;
@@ -430,7 +434,7 @@ export class Browser {
     const tab: Tab = {
       targetId, sessionId, refs: newRefTable(), inflight: new Map(), lastNet: Date.now(), url: "", title: "",
       navAt: 0, loadAt: 0, fullLoadAt: 0, docEpoch: 1, oopifs: new Map(), rev: 0, requests: new Map(), routes: [],
-      fetchEnabled: false, axIndex: new SnapshotIndex(), unsubs: [], waiters: new Set(), userOwned, lifecycleState: "live", viewport: vp,
+      fetchEnabled: false, axIndex: new SnapshotIndex(), domNodeToBackend: new Map(), dirtyBackendIds: new Set(), dirtyFullRebuild: true, unsubs: [], waiters: new Set(), userOwned, lifecycleState: "live", viewport: vp,
     };
     this.tabs.set(targetId, tab);
     const s = sessionId;
@@ -481,17 +485,56 @@ export class Browser {
         tab.last = undefined;
         tab.cache = undefined;
         tab.axIndex.reset(tab.docEpoch);
+        tab.lastDoc = undefined;
+        tab.domNodeToBackend.clear();
+        tab.dirtyBackendIds.clear();
+        tab.dirtyFullRebuild = true;
         void this.applyPendingOriginStorage(tab, p.frame.url);
         this.notifyTab(tab);
       }
     });
-    // CDP DOM invalidation hooks feeding per-tab SnapshotIndex (#19).
-    on("DOM.documentUpdated", () => { tab.axIndex.reset(tab.docEpoch); });
-    for (const domEv of ["DOM.attributeModified", "DOM.attributeRemoved", "DOM.characterDataModified", "DOM.childNodeCountUpdated"]) {
-      on(domEv, (p) => {
-        if (typeof p?.nodeId === "number") tab.axIndex.markDirty(p.nodeId);
-      });
-    }
+    // CDP DOM invalidation hooks: map frontend DOM nodeId -> backendDOMNodeId -> AX index (#19).
+    const invalidateFull = () => {
+      tab.dirtyFullRebuild = true;
+      tab.dirtyBackendIds.clear();
+      tab.axIndex.reset(tab.docEpoch);
+    };
+    const LOCAL_AX_ATTRS = new Set(["aria-label", "aria-valuetext", "aria-description", "title", "placeholder", "value"]);
+    on("DOM.documentUpdated", invalidateFull);
+    on("DOM.childNodeInserted", invalidateFull);
+    on("DOM.childNodeRemoved", invalidateFull);
+    on("DOM.childNodeCountUpdated", invalidateFull);
+    on("DOM.shadowRootPushed", invalidateFull);
+    on("DOM.shadowRootPopped", invalidateFull);
+    on("DOM.attributeModified", (p) => {
+      const attr = String(p?.name ?? "").toLowerCase();
+      const bid = typeof p?.nodeId === "number" ? tab.domNodeToBackend.get(p.nodeId) : undefined;
+      if (bid !== undefined && LOCAL_AX_ATTRS.has(attr)) {
+        tab.dirtyBackendIds.add(bid);
+        tab.axIndex.markDirty(bid);
+      } else {
+        invalidateFull();
+      }
+    });
+    on("DOM.attributeRemoved", (p) => {
+      const attr = String(p?.name ?? "").toLowerCase();
+      const bid = typeof p?.nodeId === "number" ? tab.domNodeToBackend.get(p.nodeId) : undefined;
+      if (bid !== undefined && LOCAL_AX_ATTRS.has(attr)) {
+        tab.dirtyBackendIds.add(bid);
+        tab.axIndex.markDirty(bid);
+      } else {
+        invalidateFull();
+      }
+    });
+    on("DOM.characterDataModified", (p) => {
+      const bid = typeof p?.nodeId === "number" ? tab.domNodeToBackend.get(p.nodeId) : undefined;
+      if (bid !== undefined) {
+        tab.dirtyBackendIds.add(bid);
+        tab.axIndex.markDirty(bid);
+      } else {
+        invalidateFull();
+      }
+    });
     on("Page.frameRequestedNavigation", (p) => { if (!tab.mainFrame || p.frameId === tab.mainFrame) { tab.navAt = Date.now(); this.notifyTab(tab); } });
     on("Page.frameStartedLoading", (p) => { if (!tab.mainFrame || p.frameId === tab.mainFrame) { tab.navAt = Date.now(); this.notifyTab(tab); } });
     // Ready = DOM parsed (DOMContentLoaded) plus a quiet window for scripts/XHR; images and fonts are not waited for.
@@ -850,9 +893,6 @@ export class Browser {
       roots = new Set(bids);
     }
 
-    // Attempt incremental partial-AX subtree patching for dirty roots before full capture (#19).
-    await this.patchDirtyAXSubtrees(tab);
-
     const snapOpts: SnapshotOptions = {
       ...opts,
       roots,
@@ -860,10 +900,75 @@ export class Browser {
       docEpoch: tab.docEpoch,
       axIndex: tab.axIndex,
     };
+
+    const captureOrPatch = async (): Promise<{ text: string; refCount: number; lines: number }> => {
+      const canTryIncremental =
+        !opts.full &&
+        !opts.selector &&
+        !opts.rootRef &&
+        !opts.viewportOnly &&
+        !tab.oopifs.size &&
+        !tab.dirtyFullRebuild &&
+        !!tab.lastDoc &&
+        tab.lastDoc.epoch === tab.docEpoch &&
+        tab.dirtyBackendIds.size > 0 &&
+        tab.dirtyBackendIds.size <= 16;
+
+      if (canTryIncremental && tab.lastDoc) {
+        const dirtyBids = Array.from(tab.dirtyBackendIds);
+        let allPatched = true;
+        for (const bid of dirtyBids) {
+          try {
+            const partial = await this.cdp.send<{ nodes?: any[] }>(
+              "Accessibility.getPartialAXTree",
+              { backendNodeId: bid, fetchRelatives: false },
+              tab.sessionId,
+            );
+            const nodes = partial.nodes ?? [];
+            if (!nodes.length || !patchCapturedDocNode(tab.lastDoc, bid, nodes)) {
+              allPatched = false;
+              break;
+            }
+            const rootNode = nodes.find((n: any) => n.backendDOMNodeId === bid);
+            if (rootNode) {
+              const mapped = nodes.map((n: any) => ({
+                nodeId: String(n.nodeId),
+                backendDOMNodeId: n.backendDOMNodeId,
+                parentId: n.parentId ? String(n.parentId) : undefined,
+                childIds: Array.isArray(n.childIds) ? n.childIds.map(String) : undefined,
+                role: n.role?.value,
+                name: n.name?.value === undefined ? undefined : String(n.name.value),
+                value: n.value?.value === undefined ? undefined : String(n.value.value),
+                ignored: n.ignored,
+              }));
+              tab.axIndex.patchSubtree(tab.docEpoch, String(rootNode.nodeId), mapped);
+            }
+          } catch {
+            allPatched = false;
+            break;
+          }
+        }
+        if (allPatched) {
+          tab.dirtyBackendIds.clear();
+          return renderSnapshotDoc(tab.lastDoc, tab.refs, snapOpts);
+        }
+        // Safe fallback to full rebuild if any partial patch failed
+        tab.dirtyFullRebuild = true;
+        tab.dirtyBackendIds.clear();
+      }
+
+      const full = await takeSnapshot(this.cdp, tab.sessionId, tab.refs, snapOpts, tab.oopifs);
+      if (full.doc && !opts.selector && !opts.rootRef && !opts.viewportOnly) {
+        tab.lastDoc = full.doc;
+        tab.dirtyFullRebuild = false;
+        tab.dirtyBackendIds.clear();
+        await this.syncDomNodeMap(tab);
+      }
+      return full;
+    };
+
     const [res, { url, title, webmcp }] = await Promise.all([
-      prof
-        ? prof.measure("takeSnapshot", () => takeSnapshot(this.cdp, tab.sessionId, tab.refs, snapOpts, tab.oopifs))
-        : takeSnapshot(this.cdp, tab.sessionId, tab.refs, snapOpts, tab.oopifs),
+      prof ? prof.measure("takeSnapshot", captureOrPatch) : captureOrPatch(),
       prof ? prof.measure("info", () => this.info()) : this.info(),
     ]);
     const extra: string[] = [];
@@ -944,6 +1049,33 @@ export class Browser {
     }
     if (opts.json) return finalize(JSON.stringify({ kind: "full", revision: rev, tree: treeText }));
     return finalize(head + treeText);
+  }
+
+  /** Populate frontend DOM nodeId -> backendDOMNodeId map so CDP DOM.* events resolve accurately (#19). */
+  private async syncDomNodeMap(tab: Tab): Promise<void> {
+    if (!tab.lastDoc || tab.lastDoc.main.nodes.length > 15_000) {
+      tab.dirtyFullRebuild = true;
+      return;
+    }
+    try {
+      await this.cdp.send("DOM.enable", {}, tab.sessionId);
+      const { root } = await this.cdp.send<{ root?: any }>("DOM.getDocument", { depth: -1, pierce: false }, tab.sessionId);
+      tab.domNodeToBackend.clear();
+      if (!root) return;
+      const stack = [root];
+      while (stack.length) {
+        const n = stack.pop();
+        if (!n) continue;
+        if (typeof n.nodeId === "number" && typeof n.backendNodeId === "number") {
+          tab.domNodeToBackend.set(n.nodeId, n.backendNodeId);
+        }
+        if (Array.isArray(n.children)) {
+          for (const c of n.children) stack.push(c);
+        }
+      }
+    } catch {
+      tab.dirtyFullRebuild = true;
+    }
   }
 
   /** Fetch partial AX subtrees via CDP Accessibility.getPartialAXTree and patch dirty roots in SnapshotIndex (#19). */
