@@ -74,6 +74,15 @@ test("Browser.snapshot populates and resets per-tab SnapshotIndex across navigat
     const st1 = b.snapshotIndexStats();
     assert.equal(st1.fullDirty, false);
     assert.ok(st1.nodeCount > 0, "real Chrome AX tree indexed");
+    assert.equal(st1.fullCaptures, 1);
+
+    // Mutate button text in real Chrome, mark dirty, and exercise Accessibility.getPartialAXTree -> patchSubtree
+    const btnEl = await b.resolve("button");
+    await b.evaluate(`document.querySelector('button').textContent = 'Clicked!'`);
+    b.markAXNodeDirty(btnEl.bid);
+    const patchedCount = await b.patchDirtyAXSubtrees();
+    assert.ok(patchedCount >= 1, "dirty AX subtree patched incrementally via CDP getPartialAXTree");
+    assert.ok(b.snapshotIndexStats().incrementalPatches >= 1);
 
     // Navigate resets epoch and re-indexes cleanly
     await b.goto("data:text/html,<h1>Second</h1><input aria-label='Name' value='ok'>");

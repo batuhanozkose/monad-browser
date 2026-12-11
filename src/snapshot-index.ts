@@ -17,6 +17,8 @@ export type SnapshotIndexStats = {
   nodeCount: number;
   dirtyCount: number;
   fullDirty: boolean;
+  fullCaptures: number;
+  incrementalPatches: number;
 };
 
 export class SnapshotIndex {
@@ -26,6 +28,8 @@ export class SnapshotIndex {
   private backendToNodeId = new Map<number, string>();
   private dirtyRoots = new Set<string>();
   private fullDirty = true;
+  private fullCaptures = 0;
+  private incrementalPatches = 0;
   private readonly maxNodes: number;
   private readonly maxDirtyRoots: number;
 
@@ -60,6 +64,7 @@ export class SnapshotIndex {
       }
     }
     this.fullDirty = false;
+    this.fullCaptures++;
     return true;
   }
 
@@ -162,6 +167,7 @@ export class SnapshotIndex {
       for (const cid of n.childIds ?? []) this.parentById.set(cid, n.nodeId);
     }
     this.dirtyRoots.delete(rootId);
+    this.incrementalPatches++;
     return true;
   }
 
@@ -179,6 +185,8 @@ export class SnapshotIndex {
       nodeCount: this.nodes.size,
       dirtyCount: this.dirtyRoots.size,
       fullDirty: this.fullDirty,
+      fullCaptures: this.fullCaptures,
+      incrementalPatches: this.incrementalPatches,
     };
   }
 }

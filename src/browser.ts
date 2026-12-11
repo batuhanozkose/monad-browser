@@ -484,6 +484,13 @@ export class Browser {
         this.notifyTab(tab);
       }
     });
+    // CDP DOM invalidation hooks feeding per-tab SnapshotIndex (#19).
+    on("DOM.documentUpdated", () => { tab.axIndex.reset(tab.docEpoch); });
+    for (const domEv of ["DOM.attributeModified", "DOM.attributeRemoved", "DOM.characterDataModified", "DOM.childNodeCountUpdated"]) {
+      on(domEv, (p) => {
+        if (typeof p?.nodeId === "number") tab.axIndex.markDirty(p.nodeId);
+      });
+    }
     on("Page.frameRequestedNavigation", (p) => { if (!tab.mainFrame || p.frameId === tab.mainFrame) { tab.navAt = Date.now(); this.notifyTab(tab); } });
     on("Page.frameStartedLoading", (p) => { if (!tab.mainFrame || p.frameId === tab.mainFrame) { tab.navAt = Date.now(); this.notifyTab(tab); } });
     // Ready = DOM parsed (DOMContentLoaded) plus a quiet window for scripts/XHR; images and fonts are not waited for.
@@ -842,6 +849,9 @@ export class Browser {
       roots = new Set(bids);
     }
 
+    // Attempt incremental partial-AX subtree patching for dirty roots before full capture (#19).
+    await this.patchDirtyAXSubtrees(tab);
+
     const snapOpts: SnapshotOptions = {
       ...opts,
       roots,
@@ -933,6 +943,53 @@ export class Browser {
     }
     if (opts.json) return finalize(JSON.stringify({ kind: "full", revision: rev, tree: treeText }));
     return finalize(head + treeText);
+  }
+
+  /** Fetch partial AX subtrees via CDP Accessibility.getPartialAXTree and patch dirty roots in SnapshotIndex (#19). */
+  async patchDirtyAXSubtrees(tab = this.tab()): Promise<number> {
+    if (tab.axIndex.needsFullRebuild(tab.docEpoch)) return 0;
+    const roots = tab.axIndex.coalescedDirtyRoots();
+    if (!roots.length) return 0;
+    let patched = 0;
+    for (const rootId of roots) {
+      const node = tab.axIndex.getNode(rootId);
+      if (!node?.backendDOMNodeId) {
+        tab.axIndex.reset(tab.docEpoch);
+        return patched;
+      }
+      try {
+        const res = await this.cdp.send<{ nodes?: any[] }>(
+          "Accessibility.getPartialAXTree",
+          { backendNodeId: node.backendDOMNodeId, fetchRelatives: false },
+          tab.sessionId,
+        );
+        const mapped = (res.nodes ?? []).map((n: any) => ({
+          nodeId: String(n.nodeId),
+          backendDOMNodeId: n.backendDOMNodeId,
+          parentId: n.parentId ? String(n.parentId) : undefined,
+          childIds: Array.isArray(n.childIds) ? n.childIds.map(String) : undefined,
+          role: n.role?.value,
+          name: n.name?.value === undefined ? undefined : String(n.name.value),
+          value: n.value?.value === undefined ? undefined : String(n.value.value),
+          ignored: n.ignored,
+        }));
+        if (mapped.length && tab.axIndex.patchSubtree(tab.docEpoch, rootId, mapped)) {
+          patched++;
+        } else {
+          tab.axIndex.reset(tab.docEpoch);
+          return patched;
+        }
+      } catch {
+        tab.axIndex.reset(tab.docEpoch);
+        return patched;
+      }
+    }
+    return patched;
+  }
+
+  /** Mark a backendDOMNodeId dirty on the active tab's SnapshotIndex (#19). */
+  markAXNodeDirty(backendNodeId: number): void {
+    this.tab().axIndex.markDirty(backendNodeId);
   }
 
   /** Current tab's bounded AX SnapshotIndex stats (#19). */
