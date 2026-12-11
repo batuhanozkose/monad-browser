@@ -360,7 +360,7 @@ export function diffValues(kind: WatchKind, oldVal: string, newVal: string, maxB
     out = added.length ? added.map((l) => `+ ${l}`).join("\n") : "(no new entries)";
   } else {
     const d = renderDiff(oldVal.split("\n"), newVal.split("\n"));
-    out = d.text || "(lines reordered)";
+    out = d.aborted ? `(large change: +${d.added} -${d.removed})` : (d.text || "(lines reordered)");
   }
   return truncateBytes(out, maxBytes);
 }

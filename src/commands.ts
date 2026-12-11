@@ -584,6 +584,7 @@ export const COMMANDS: Record<string, Cmd> = {
       const opts = { interactive: !!flags.interactive };
       const render = (before: string[], after: string[]) => {
         const d = renderDiff(before, after);
+        if (d.aborted) return `+${d.added} -${d.removed} (diff truncated: too many changes)`;
         return d.added || d.removed ? `+${d.added} -${d.removed}, ${d.same} unchanged\n${d.text}` : "no changes";
       };
       if (sub === "snapshot") {
