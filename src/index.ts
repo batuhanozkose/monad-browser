@@ -25,4 +25,5 @@ export { startLiveView, type LiveServerHandle } from "./live.js";
 export { ObserveHub, formatObserveJsonl, type ObserveEvent, type ObserveSubscription } from "./observe.js";
 export { ContextPool, type ContextPoolOptions, type ContextPoolStats } from "./context-pool.js";
 export { parseFieldSpec, buildQueryExpression, type QueryFieldSpec, type QueryOptions } from "./query.js";
+export { rankSnapshotLines, type RankSnapshotOptions, type RankedSnapshotResult } from "./snapshot-rank.js";
 export { VERSION } from "./version.js";
