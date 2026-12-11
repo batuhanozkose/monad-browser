@@ -77,3 +77,42 @@ test("Browser.runBatch enforces live tab revision and captures final snapshot in
     await b.close();
   }
 });
+
+
+test("standalone Node child exits cleanly with structured timeout on never-settling Promise & hung observation (#25)", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const script = `
+    import { runGuardedBatch } from './dist/index.js';
+    let afterCalls = 0;
+    const r1 = await runGuardedBatch(
+      [{ label: 'hung', run: () => new Promise(() => {}) }, { label: 'never', run: async () => { afterCalls++; } }],
+      { currentRevision: () => 1, timeoutMs: 25 }
+    );
+    const r2 = await runGuardedBatch(
+      [{ label: 'done', run: async () => 'ok' }],
+      { currentRevision: () => 1, timeoutMs: 25, finalObservation: () => new Promise(() => {}) }
+    );
+    const r3 = await runGuardedBatch(
+      [{ label: 'fast', run: async () => 42 }],
+      { currentRevision: () => 1, timeoutMs: 60_000 }
+    );
+    console.log(JSON.stringify({ afterCalls, r1, r2, r3 }));
+  `;
+  const t0 = performance.now();
+  const stdout = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: process.cwd(),
+    encoding: "utf8",
+    timeout: 5000,
+  });
+  const elapsed = performance.now() - t0;
+  const parsed = JSON.parse(stdout.trim());
+  assert.equal(parsed.afterCalls, 0, "subsequent step must not run after timeout");
+  assert.equal(parsed.r1.ok, false);
+  assert.equal(parsed.r1.abortedReason, "timeout");
+  assert.equal(parsed.r1.steps[0].status, "unknown");
+  assert.equal(parsed.r2.ok, false);
+  assert.equal(parsed.r2.abortedReason, "observation_failed");
+  assert.equal(parsed.r2.steps[0].status, "completed");
+  assert.equal(parsed.r3.ok, true);
+  assert.ok(elapsed < 3000, `fast call with 60s deadline must not leave lingering timer (elapsed ${elapsed.toFixed(0)}ms)`);
+});

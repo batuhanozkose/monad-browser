@@ -1,4 +1,4 @@
-// Revision-guarded action batches with step timings, in-flight deadline/abort enforcement,
+// Revision-guarded action batches with step timings, referenced in-flight deadline/abort enforcement,
 // and one final observation (#25). Never retries side effects; distinguishes completed vs unknown outcomes.
 
 export type GuardedStep = {
@@ -35,37 +35,49 @@ class DeadlineError extends Error {
 }
 
 async function raceWithGuard<T>(
-  work: Promise<T>,
+  thunk: () => Promise<T>,
   deadline: number | undefined,
   signal: AbortSignal | undefined,
 ): Promise<T> {
   if (signal?.aborted) throw new DeadlineError("aborted");
   const remaining = deadline !== undefined ? deadline - performance.now() : undefined;
   if (remaining !== undefined && remaining <= 0) throw new DeadlineError("timeout");
+
+  let work: Promise<T>;
+  try {
+    work = Promise.resolve(thunk());
+  } catch (syncErr) {
+    throw syncErr;
+  }
+
+  // Swallow late rejections if we settle early due to timeout/abort.
+  work.catch(() => {});
+
   if (remaining === undefined && !signal) return work;
 
   return new Promise<T>((resolve, reject) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = () => {
+      if (timer) { clearTimeout(timer); timer = undefined; }
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
     const onAbort = () => {
       if (settled) return;
       settled = true;
-      if (timer) clearTimeout(timer);
+      cleanup();
       reject(new DeadlineError("aborted"));
-    };
-    const cleanup = () => {
-      if (timer) clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
     };
     if (signal) signal.addEventListener("abort", onAbort, { once: true });
     if (remaining !== undefined) {
+      // Keep timer referenced while work is pending so standalone Node processes never exit prematurely;
+      // always cleared in cleanup() on every terminal path so fast calls leave zero lingering timers.
       timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         cleanup();
         reject(new DeadlineError("timeout"));
       }, Math.max(0, remaining));
-      if (typeof timer.unref === "function") timer.unref();
     }
     work.then(
       (v) => { if (!settled) { settled = true; cleanup(); resolve(v); } },
@@ -123,11 +135,10 @@ export async function runGuardedBatch(
     const step = steps[i];
     const st = performance.now();
     try {
-      const value = await raceWithGuard(step.run(), deadline, opts.signal);
+      const value = await raceWithGuard(() => step.run(), deadline, opts.signal);
       results.push({ index: i, label: step.label, ok: true, status: "completed", ms: performance.now() - st, value });
     } catch (e: any) {
       if (e instanceof DeadlineError) {
-        // Step was in-flight when deadline/abort fired: mark outcome unknown so callers do not blindly retry.
         results.push({ index: i, label: step.label, ok: false, status: "unknown", ms: performance.now() - st, error: e.message });
         return {
           ok: false,
@@ -152,7 +163,7 @@ export async function runGuardedBatch(
 
   if (opts.finalObservation) {
     try {
-      const observation = await raceWithGuard(opts.finalObservation(), deadline, opts.signal);
+      const observation = await raceWithGuard(() => opts.finalObservation!(), deadline, opts.signal);
       return {
         ok: true,
         expectedRevision: opts.expectedRevision,
@@ -162,7 +173,6 @@ export async function runGuardedBatch(
         observation,
       };
     } catch (e: any) {
-      // Preserve completed step receipts so callers never blindly retry an already-submitted side effect.
       return {
         ok: false,
         abortedReason: "observation_failed",
