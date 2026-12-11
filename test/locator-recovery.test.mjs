@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { recoverLocator } from "../dist/locator-recovery.js";
+import { ActionError } from "../dist/errors.js";
 
 test("recoverLocator: blocks benign->destructive match, conflicting labels, localized destructive, wrong origin/frame (#26)", () => {
-  // Reproducer from review: benign saved control ("View") must NEVER match destructive candidate ("Delete") even with same id
   const repro = recoverLocator(
     { id: "a", label: "View" },
     [{ id: "a", label: "Delete", selector: "#a" }],
@@ -12,7 +12,6 @@ test("recoverLocator: blocks benign->destructive match, conflicting labels, loca
   assert.equal(repro.recovered, false);
   assert.equal(repro.reason, "destructive_candidate_blocked");
 
-  // Conflicting non-destructive label also fails closed even when id matches
   const conflict = recoverLocator(
     { id: "a", label: "View Details" },
     [{ id: "a", label: "Cancel", selector: "#a" }],
@@ -21,7 +20,6 @@ test("recoverLocator: blocks benign->destructive match, conflicting labels, loca
   assert.equal(conflict.recovered, false);
   assert.equal(conflict.reason, "conflicting_semantics");
 
-  // Turkish localized destructive action ("Sil", "Öde") blocked
   const trDestructive = recoverLocator(
     { id: "btn1", label: "Devam" },
     [{ id: "btn1", label: "Öde", selector: "#btn1" }],
@@ -29,7 +27,6 @@ test("recoverLocator: blocks benign->destructive match, conflicting labels, loca
   );
   assert.equal(trDestructive.recovered, false);
 
-  // Frame mismatch blocked
   const badFrame = recoverLocator(
     { role: "button", label: "Export CSV", testId: "export-btn" },
     [{ selector: "button.new", role: "button", label: "Export CSV", testId: "export-btn" }],
@@ -38,7 +35,6 @@ test("recoverLocator: blocks benign->destructive match, conflicting labels, loca
   assert.equal(badFrame.recovered, false);
   assert.equal(badFrame.reason, "frame_mismatch");
 
-  // Valid unambiguous benign recovery succeeds
   const ok = recoverLocator(
     { role: "button", label: "Export CSV", testId: "export-btn", landmark: "main" },
     [
@@ -51,8 +47,7 @@ test("recoverLocator: blocks benign->destructive match, conflicting labels, loca
   assert.equal(ok.candidate?.selector, "button.new-class-1");
 });
 
-
-test("runSavedFlow replay never retries post-dispatch timeout, but recovers pre-dispatch not_found (#26)", async () => {
+test("runSavedFlow replay requires typed stage='pre_dispatch' ActionError and never retries prose or post-dispatch errors (#26)", async () => {
   const { mkdtempSync, mkdirSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
@@ -80,45 +75,73 @@ test("runSavedFlow replay never retries post-dispatch timeout, but recovers pre-
     };
     writeFileSync(join(dir, "flows", "export-flow.json"), JSON.stringify(flowDoc));
 
-    // 1. Post-dispatch timeout after side effect MUST NOT trigger recovery/second invocation
-    let timeoutCalls = 0;
+    const provider = async () => ({
+      origin: "https://app.example",
+      candidates: [{ selector: ".new-btn", role: "button", label: "Export CSV", testId: "export-btn" }],
+    });
+
+    // 1. Exact review reproducer: error prose containing "no element found" after dispatch -> MUST run exactly once
+    let proseCalls = 0;
     await assert.rejects(
       () => runSavedFlow({
         name: "export-flow",
         replayCommand: async () => {
-          timeoutCalls++;
-          throw new Error("navigation timeout after click");
+          proseCalls++;
+          throw new Error("after click: no element found for confirmation");
         },
-        collectCandidates: async () => ({
-          origin: "https://app.example",
-          candidates: [{ selector: ".new-btn", role: "button", label: "Export CSV", testId: "export-btn" }],
-        }),
+        collectCandidates: provider,
       }),
       /failed across all tiers/,
     );
-    assert.equal(timeoutCalls, 1, "post-dispatch timeout must NOT be retried");
+    assert.equal(proseCalls, 1, "error prose must never trigger a second invocation");
 
-    // 2. Pre-dispatch not_found lookup failure recovers cleanly via healed selector
+    // 2. Post-dispatch error carrying code='not_found' (or untagged ActionError) -> MUST run exactly once
+    let postDispatchCalls = 0;
+    await assert.rejects(
+      () => runSavedFlow({
+        name: "export-flow",
+        replayCommand: async () => {
+          postDispatchCalls++;
+          throw new ActionError("not_found", "confirmation banner not found", { stage: "post_dispatch" });
+        },
+        collectCandidates: provider,
+      }),
+      /failed across all tiers/,
+    );
+    assert.equal(postDispatchCalls, 1, "post_dispatch not_found must never retry");
+
+    let untaggedCalls = 0;
+    await assert.rejects(
+      () => runSavedFlow({
+        name: "export-flow",
+        replayCommand: async () => {
+          untaggedCalls++;
+          throw new ActionError("not_found", "generic not_found without stage");
+        },
+        collectCandidates: provider,
+      }),
+      /failed across all tiers/,
+    );
+    assert.equal(untaggedCalls, 1, "unknown-stage ActionError must fail closed");
+
+    // 3. Positive control: typed ActionError(stage='pre_dispatch') recovers and dispatches exactly once
+    let dispatchedEffects = 0;
     const seenArgvs = [];
     const ok = await runSavedFlow({
       name: "export-flow",
       replayCommand: async (argv) => {
         seenArgvs.push(argv);
         if (argv[1] === ".old-btn") {
-          const err = new Error("matched nothing: .old-btn");
-          err.code = "not_found";
-          throw err;
+          throw new ActionError("not_found", "no element matches selector: .old-btn", { stage: "pre_dispatch" });
         }
+        dispatchedEffects++;
         return "ok clicked .new-btn";
       },
-      collectCandidates: async () => ({
-        origin: "https://app.example",
-        candidates: [{ selector: ".new-btn", role: "button", label: "Export CSV", testId: "export-btn" }],
-      }),
+      collectCandidates: provider,
     });
     assert.equal(ok.tier, "replay");
-    assert.equal(seenArgvs.length, 2);
-    assert.deepEqual(seenArgvs[1], ["click", ".new-btn"]);
+    assert.equal(dispatchedEffects, 1, "exactly one side effect dispatched");
+    assert.deepEqual(seenArgvs, [["click", ".old-btn"], ["click", ".new-btn"]]);
   } finally {
     if (oldHome === undefined) delete process.env.MONAD_HOME;
     else process.env.MONAD_HOME = oldHome;

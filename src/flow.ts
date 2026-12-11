@@ -3,6 +3,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cookieHeaderForUrl, getVaultEntry } from "./auth.js";
+import { ActionError } from "./errors.js";
 import { normalizeHost, type Browser, type NetRequest } from "./browser.js";
 import { stateDir } from "./paths.js";
 import { recoverLocator, type LocatorCandidate, type LocatorFingerprint } from "./locator-recovery.js";
@@ -54,11 +55,16 @@ export type SavedFlow = {
 
 const RECOVERABLE_LOCATOR_COMMANDS = new Set(["click", "fill", "hover", "check", "uncheck", "select", "focus"]);
 
+/**
+ * Only trust a typed ActionError produced by the resolver with explicit stage === "pre_dispatch".
+ * Never infer dispatch state from free-form error prose or an untagged generic error code.
+ */
 function isPreDispatchLocatorError(err: unknown): boolean {
-  const code = (err as any)?.code;
-  if (code === "not_found" || code === "stale_ref") return true;
-  const msg = String((err as any)?.message ?? err ?? "");
-  return /\b(not_found|stale_ref|unknown ref|matched nothing|no element found)\b/i.test(msg);
+  return (
+    err instanceof ActionError &&
+    err.stage === "pre_dispatch" &&
+    (err.code === "not_found" || err.code === "stale_ref")
+  );
 }
 
 const SENSITIVE_HEADERS = new Set([

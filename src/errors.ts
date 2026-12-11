@@ -16,9 +16,13 @@ export type ActionErrorCode =
   | "user_tab_protected"
   | "not_found";
 
+export type ActionErrorStage = "pre_dispatch" | "post_dispatch";
+
 export class ActionError extends Error {
-  constructor(public readonly code: ActionErrorCode, message: string) {
+  public readonly stage?: ActionErrorStage;
+  constructor(public readonly code: ActionErrorCode, message: string, opts?: { stage?: ActionErrorStage }) {
     super(message);
     this.name = "ActionError";
+    this.stage = opts?.stage;
   }
 }

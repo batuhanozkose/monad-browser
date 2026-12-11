@@ -1159,9 +1159,9 @@ export class Browser {
     if (m) {
       const n = Number(m[1]);
       const ref = tab.refs.byRef.get(n);
-      if (!ref) throw new ActionError("stale_ref", `unknown ref @${n} — take a fresh snapshot`);
+      if (!ref) throw new ActionError("stale_ref", `unknown ref @${n} — take a fresh snapshot`, { stage: "pre_dispatch" });
       if (ref.epoch !== undefined && ref.epoch !== tab.docEpoch) {
-        throw new ActionError("stale_ref", `@${n} (${ref.role} "${ref.name}") is from a previous document — take a fresh snapshot`);
+        throw new ActionError("stale_ref", `@${n} (${ref.role} "${ref.name}") is from a previous document — take a fresh snapshot`, { stage: "pre_dispatch" });
       }
       if (!verify || await this.isAttached(ref.el)) return ref.el;
       // Self-heal by role + name (top document only).
@@ -1193,31 +1193,31 @@ export class Browser {
         tab.refs.byBackend.set(elKey(ref.el), n);
         return ref.el;
       }
-      throw new ActionError("stale_ref", `@${n} (${ref.role} "${ref.name}") is gone from the page — take a fresh snapshot`);
+      throw new ActionError("stale_ref", `@${n} (${ref.role} "${ref.name}") is gone from the page — take a fresh snapshot`, { stage: "pre_dispatch" });
     }
     const topDoc: DocRef = { sid: tab.sessionId };
     const loc = /^(label|placeholder|alt|title|testid|nth)=([\s\S]+)$/.exec(t);
     if (loc) {
       const hit = await this.findByLocator(loc[1], loc[2], topDoc);
-      if (!hit) throw new ActionError("not_found", `no element matches ${loc[1]}=${loc[2]}`);
+      if (!hit) throw new ActionError("not_found", `no element matches ${loc[1]}=${loc[2]}`, { stage: "pre_dispatch" });
       return hit;
     }
     if (t.startsWith("text~=")) {
       const name = t.slice(6);
       const hit = await this.findInFrames(name, undefined, topDoc, true);
-      if (!hit) throw new ActionError("not_found", `no element containing "${name}"`);
+      if (!hit) throw new ActionError("not_found", `no element containing "${name}"`, { stage: "pre_dispatch" });
       return hit;
     }
     if (t.startsWith("text=")) {
       const name = t.slice(5);
       const hit = await this.findInFrames(name, undefined, topDoc);
-      if (!hit) throw new ActionError("not_found", `no element named "${name}"`);
+      if (!hit) throw new ActionError("not_found", `no element named "${name}"`, { stage: "pre_dispatch" });
       return hit;
     }
     const rm = /^role=([\w-]+)(?::(.+))?$/.exec(t);
     if (rm) {
       const hit = await this.findInFrames(rm[2], rm[1], topDoc);
-      if (!hit) throw new ActionError("not_found", `no ${rm[1]}${rm[2] ? ` named "${rm[2]}"` : ""}`);
+      if (!hit) throw new ActionError("not_found", `no ${rm[1]}${rm[2] ? ` named "${rm[2]}"` : ""}`, { stage: "pre_dispatch" });
       return hit;
     }
     const topBid = await this.queryCss(t, topDoc);
@@ -1227,7 +1227,7 @@ export class Browser {
       const bid = await this.queryCss(t, d);
       if (bid !== undefined) return this.elFor(bid, d);
     }
-    throw new ActionError("not_found", `no element matches selector: ${t}`);
+    throw new ActionError("not_found", `no element matches selector: ${t}`, { stage: "pre_dispatch" });
   }
 
   private async matchByHint(bids: number[], hint: string, sid: string): Promise<number[]> {
