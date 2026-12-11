@@ -22,4 +22,5 @@ export {
 export { FlowRecorder, saveRecordedFlow, loadFlow, listFlows, deleteFlow, runSavedFlow, type SavedFlow } from "./flow.js";
 export { discoverWebMcp, invokeWebMcp, formatWebMcpList, type WebMcpTool } from "./webmcp.js";
 export { startLiveView, type LiveServerHandle } from "./live.js";
+export { ObserveHub, formatObserveJsonl, type ObserveEvent, type ObserveSubscription } from "./observe.js";
 export { VERSION } from "./version.js";
