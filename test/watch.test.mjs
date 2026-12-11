@@ -491,3 +491,22 @@ test("applyOutcomes & createOutcomeBatcher commit batches atomically without los
     else process.env.MONAD_HOME = old;
   }
 });
+
+
+test("reordered feed entries do not trigger contains filters and duplicate titles with distinct GUIDs are preserved (#16)", () => {
+  const prev = "Alpha — https://e.co/1\nBeta — https://e.co/2";
+  const reordered = "Beta — https://e.co/2\nAlpha — https://e.co/1";
+  assert.equal(shouldFire("rss", { op: "contains", value: "Alpha" }, true, prev, reordered), false);
+  assert.equal(diffValues("rss", prev, reordered), "(no new entries)");
+
+  const withNew = "Gamma — https://e.co/3\nBeta — https://e.co/2\nAlpha — https://e.co/1";
+  assert.equal(shouldFire("rss", { op: "contains", value: "Gamma" }, true, prev, withNew), true);
+  assert.equal(diffValues("rss", prev, withNew), "+ Gamma — https://e.co/3");
+
+  const dupFeed = feedValue([
+    { id: "guid-1", title: "Release", link: "https://e.co/r" },
+    { id: "guid-2", title: "Release", link: "https://e.co/r" },
+  ]);
+  assert.match(dupFeed, /\[guid-1\]/);
+  assert.match(dupFeed, /\[guid-2\]/);
+});

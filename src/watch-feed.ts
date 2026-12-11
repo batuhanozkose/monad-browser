@@ -135,10 +135,20 @@ export function parseFeed(body: string, limit = 20): FeedEntry[] {
   return limit > 0 ? out.slice(0, limit) : out;
 }
 
-/** Render feed entries as the value that is hashed and diffed. */
+/** Render feed entries as the value that is hashed and diffed, disambiguating duplicate titles by GUID/id. */
 export function feedValue(entries: FeedEntry[]): string {
-  return entries.map((e) => {
+  const baseLines = entries.map((e) => {
     const title = e.title || e.id;
     return norm(e.link && e.link !== title ? `${title} — ${e.link}` : title);
+  });
+  const counts = new Map<string, number>();
+  for (const line of baseLines) if (line) counts.set(line, (counts.get(line) ?? 0) + 1);
+  return entries.map((e, i) => {
+    const base = baseLines[i];
+    if (!base) return "";
+    if ((counts.get(base) ?? 0) > 1 && e.id && e.id !== base && e.id !== e.title && e.id !== e.link) {
+      return norm(`${base} [${e.id}]`);
+    }
+    return base;
   }).filter(Boolean).join("\n");
 }

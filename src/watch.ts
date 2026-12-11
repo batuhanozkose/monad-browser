@@ -305,9 +305,10 @@ export function conditionHolds(c: Condition, value: string): boolean {
   }
 }
 
-/** Lines present in newVal but not oldVal (feeds wake on new entries only). */
+/** Lines present in newVal that were not in oldVal (O(N+M) set membership; reorder-safe for feeds/releases). */
 export function addedLines(oldVal: string, newVal: string): string[] {
-  return diffLines(oldVal.split("\n"), newVal.split("\n")).filter((o) => o.t === "+").map((o) => o.line);
+  const prev = new Set(oldVal ? oldVal.split("\n").filter(Boolean) : []);
+  return (newVal ? newVal.split("\n").filter(Boolean) : []).filter((line) => !prev.has(line));
 }
 
 /** Fire on the transition into the condition, never on every interval. */
