@@ -9,6 +9,7 @@ import { ActionError } from "./errors.js";
 import { takeSnapshot, newRefTable, elKey, DEFAULT_MAX_LINES, type El, type RefTable, type SnapshotOptions } from "./snapshot.js";
 import { SnapshotIndex, type SnapshotIndexStats } from "./snapshot-index.js";
 import { ObserveHub, type ObserveEvent } from "./observe.js";
+import { ContextPool, type ContextPoolStats } from "./context-pool.js";
 import { modifierBit, modifierKeyName, resolveKey } from "./keys.js";
 import { VERSION } from "./version.js";
 
@@ -54,6 +55,8 @@ export type BrowserOptions = {
   ephemeralProfileDir?: string; // temp snapshot of a Chrome profile to delete on close
   captureFlow?: boolean;
   lowMemory?: boolean;
+  /** Opt-in count of prewarmed isolated BrowserContexts for renderInContext (default 0 = disabled, #22). */
+  warmContexts?: number;
 };
 
 /** A searchable document: a session, plus a frameId for same-process child frames, plus its <iframe> owner chain. */
@@ -250,6 +253,7 @@ export class Browser {
   private activePopups: Tab[] = [];
   /** Optional flow capture listener attached by `src/flow.ts`. */
   flowCaptureListener?: (ev: { tabId: string; sessionId: string; request: NetRequest }) => void;
+  private contextPool?: ContextPool<string>;
 
   constructor(private opts: BrowserOptions = {}) {
     if (opts.allowedDomains !== undefined) {
@@ -266,6 +270,7 @@ export class Browser {
   get defaultDownloadPath() { return this.opts.downloadPath; }
   get allowedDomainsList() { return this.allowedDomains; }
   cdpUrl() { return this.chrome?.wsUrl ?? this.opts.cdpEndpoint ?? ""; }
+  contextPoolStats(): ContextPoolStats | undefined { return this.contextPool?.stats(); }
   lastSnapshotMeta() { const last = this.tab().last; return last ? { lines: last.lines, key: last.key, rev: last.rev } : undefined; }
   currentTabSessionId() { return this.tab().sessionId; }
   currentTabId() { return this.tab().targetId; }
@@ -1840,7 +1845,17 @@ export class Browser {
   async renderInContext(opts: IsolatedRenderOptions): Promise<IsolatedRenderResult> {
     this.assertUrlAllowed(opts.url);
     const timeoutMs = opts.timeoutMs ?? 25_000;
-    const { browserContextId } = await this.cdp.send<{ browserContextId: string }>("Target.createBrowserContext", { disposeOnDetach: true });
+    const warmCount = Math.max(0, Math.floor(this.opts.warmContexts ?? Number(process.env.MONAD_WARM_CONTEXTS ?? 0)));
+    if (warmCount > 0 && !this.contextPool) {
+      this.contextPool = new ContextPool<string>({
+        maxSize: warmCount,
+        create: async () => (await this.cdp.send<{ browserContextId: string }>("Target.createBrowserContext", { disposeOnDetach: true })).browserContextId,
+        dispose: async (id) => { await this.cdp.send("Target.disposeBrowserContext", { browserContextId: id }).catch(() => {}); },
+      });
+    }
+    const browserContextId = this.contextPool
+      ? await this.contextPool.checkout()
+      : (await this.cdp.send<{ browserContextId: string }>("Target.createBrowserContext", { disposeOnDetach: true })).browserContextId;
     let targetId = "";
     let sessionId = "";
     const unsubs: (() => void)[] = [];
@@ -2628,6 +2643,10 @@ export class Browser {
   }
 
   async close() {
+    if (this.contextPool) {
+      await this.contextPool.drain().catch(() => {});
+      this.contextPool = undefined;
+    }
     for (const tab of this.tabs.values()) {
       if (tab.lifecycleState === "frozen") {
         await this.cdp.send("Page.setWebLifecycleState", { state: "active" }, tab.sessionId).catch(() => {});
