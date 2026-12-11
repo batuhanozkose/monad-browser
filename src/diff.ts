@@ -249,9 +249,9 @@ export function treeChange(prev: string[], next: string[]): TreeChange {
 
 /** Apply a `treeChange` to a previous snapshot. Returns a new array; `prev` is not mutated. */
 export function applyTreeChange(prev: string[], change: TreeChange): string[] {
-  const out = prev.slice();
-  out.splice(change.startLine, change.deleteCount, ...change.lines);
-  return out;
+  const start = Math.max(0, Math.min(change.startLine, prev.length));
+  const end = Math.max(start, Math.min(start + change.deleteCount, prev.length));
+  return prev.slice(0, start).concat(change.lines, prev.slice(end));
 }
 
 /** Glob for URLs and selectors: `*` stays inside a path segment, `**` crosses segments. */

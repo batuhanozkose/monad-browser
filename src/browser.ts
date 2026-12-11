@@ -831,20 +831,24 @@ export class Browser {
     const rev = ++tab.rev;
     tab.last = { key, lines, rev };
     if (opts.diff && prev) {
-      // Bound Myers edit distance so full-page churn bails in <1 ms instead of allocating tens of MB.
-      const maxD = Math.max(64, Math.ceil(Math.max(prev.lines.length, lines.length) * 0.7));
-      const d = renderDiff(prev.lines, lines, { maxD });
-      if (!d.aborted) {
-        if (!d.added && !d.removed) {
-          if (opts.json) return JSON.stringify({ kind: "unchanged", revision: rev });
-          return `unchanged rev ${rev}${extra.length ? `\n${extra.join("\n")}` : ""}`;
+      if (opts.json) {
+        const change: TreeChange = treeChange(prev.lines, lines);
+        if (change.deleteCount === 0 && change.lines.length === 0) {
+          return JSON.stringify({ kind: "unchanged", revision: rev });
         }
-        if (d.text.length < res.text.length * 0.7) {
-          if (opts.json) {
-            const change: TreeChange = treeChange(prev.lines, lines);
-            const delta = JSON.stringify({ kind: "delta", baseRevision: prev.rev, revision: rev, treeChange: change });
-            if (delta.length < res.text.length * 0.7) return delta;
-          } else {
+        if (change.lines.length < lines.length * 0.85) {
+          const delta = JSON.stringify({ kind: "delta", baseRevision: prev.rev, revision: rev, treeChange: change });
+          if (delta.length < res.text.length * 0.7) return delta;
+        }
+      } else {
+        // Bound Myers edit distance so full-page churn bails in <1 ms instead of allocating tens of MB.
+        const maxD = Math.max(64, Math.ceil(Math.max(prev.lines.length, lines.length) * 0.7));
+        const d = renderDiff(prev.lines, lines, { maxD });
+        if (!d.aborted) {
+          if (!d.added && !d.removed) {
+            return `unchanged rev ${rev}${extra.length ? `\n${extra.join("\n")}` : ""}`;
+          }
+          if (d.text.length < res.text.length * 0.7) {
             return `${head}(diff rev ${prev.rev}→${rev}: +${d.added} -${d.removed}, ${d.same} unchanged)\n${d.text}`;
           }
         }

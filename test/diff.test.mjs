@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { diffLines, renderDiff } from "../dist/diff.js";
+import { diffLines, renderDiff, treeChange, applyTreeChange } from "../dist/diff.js";
 
 function reconstruct(a, ops) {
   const out = [];
@@ -74,4 +74,27 @@ test("renderDiff: aborted diff is never reported as unchanged", () => {
   const d = renderDiff(a, b, { maxD: 10 });
   assert.equal(d.aborted, true);
   assert.ok(d.added > 0 || d.removed > 0);
+});
+
+test("applyTreeChange: stack-safe on 200k inserts, preserves immutability, handles edge cases (#13)", () => {
+  const big = Array.from({ length: 200_000 }, (_, i) => `row ${i}`);
+  const prevEmpty = [];
+  const resBig = applyTreeChange(prevEmpty, treeChange(prevEmpty, big));
+  assert.equal(resBig.length, 200_000);
+  assert.equal(prevEmpty.length, 0);
+
+  const cases = [
+    [["a", "b", "c", "d"], ["a", "d"]], // middle delete
+    [["h", "1", "2", "3", "t"], ["h", "x", "2", "y", "t"]], // distant edits
+    [["🚀 merhaba", "日本語", "line"], ["🚀 merhaba", "🌍 dünya", "line"]], // Unicode
+    [["same", "lines"], ["same", "lines"]], // unchanged
+    [["only"], []], // empty target
+  ];
+  for (const [prev, next] of cases) {
+    const snap = prev.slice();
+    const change = treeChange(prev, next);
+    const patched = applyTreeChange(prev, change);
+    assert.deepEqual(patched, next);
+    assert.deepEqual(prev, snap, "prev array must remain immutable");
+  }
 });
