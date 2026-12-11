@@ -26,6 +26,25 @@ test("runGuardedBatch: preserves completed receipts on observation failure and r
   assert.equal(stale.ok, false);
   assert.equal(stale.abortedReason, "stale_revision");
   assert.equal(submissions, 1);
+
+  // Reproducer from follow-up review: slow last step exceeding timeoutMs MUST abort with status="unknown"
+  const slow = await runGuardedBatch(
+    [{ label: "slow", run: () => new Promise((r) => setTimeout(r, 80)) }],
+    { timeoutMs: 10, currentRevision: () => 1 },
+  );
+  assert.equal(slow.ok, false);
+  assert.equal(slow.abortedReason, "timeout");
+  assert.equal(slow.steps[0].status, "unknown");
+  assert.ok(slow.totalMs < 60, `expected bounded timeout, got ${slow.totalMs}ms`);
+
+  // Hung observation respects deadline and preserves completed step receipts
+  const hungObs = await runGuardedBatch(
+    [{ label: "submit", run: async () => "submitted" }],
+    { timeoutMs: 15, currentRevision: () => 1, finalObservation: () => new Promise(() => {}) },
+  );
+  assert.equal(hungObs.ok, false);
+  assert.equal(hungObs.abortedReason, "observation_failed");
+  assert.equal(hungObs.steps[0].status, "completed");
 });
 
 test("Browser.runBatch enforces live tab revision and captures final snapshot in real Chrome (#25)", async () => {

@@ -1,6 +1,5 @@
-// Revision-guarded action batches with step timings and one final observation (#25).
-// Stops immediately on precondition mismatch, timeout, abort, or step failure;
-// never retries side effects and always returns completed step receipts even if finalObservation fails.
+// Revision-guarded action batches with step timings, in-flight deadline/abort enforcement,
+// and one final observation (#25). Never retries side effects; distinguishes completed vs unknown outcomes.
 
 export type GuardedStep = {
   label: string;
@@ -11,6 +10,8 @@ export type GuardedStepResult = {
   index: number;
   label: string;
   ok: boolean;
+  /** "completed" | "failed" | "unknown" (timed out / aborted while in-flight; side effect state uncertain). */
+  status: "completed" | "failed" | "unknown";
   ms: number;
   value?: unknown;
   error?: string;
@@ -26,6 +27,52 @@ export type GuardedBatchResult = {
   observation?: string;
   observationError?: string;
 };
+
+class DeadlineError extends Error {
+  constructor(public readonly reason: "timeout" | "aborted") {
+    super(reason === "timeout" ? "batch deadline exceeded" : "batch aborted");
+  }
+}
+
+async function raceWithGuard<T>(
+  work: Promise<T>,
+  deadline: number | undefined,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  if (signal?.aborted) throw new DeadlineError("aborted");
+  const remaining = deadline !== undefined ? deadline - performance.now() : undefined;
+  if (remaining !== undefined && remaining <= 0) throw new DeadlineError("timeout");
+  if (remaining === undefined && !signal) return work;
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      reject(new DeadlineError("aborted"));
+    };
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    if (remaining !== undefined) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new DeadlineError("timeout"));
+      }, Math.max(0, remaining));
+      if (typeof timer.unref === "function") timer.unref();
+    }
+    work.then(
+      (v) => { if (!settled) { settled = true; cleanup(); resolve(v); } },
+      (e) => { if (!settled) { settled = true; cleanup(); reject(e); } },
+    );
+  });
+}
 
 export async function runGuardedBatch(
   steps: GuardedStep[],
@@ -63,7 +110,7 @@ export async function runGuardedBatch(
         totalMs: performance.now() - t0,
       };
     }
-    if (deadline !== undefined && performance.now() > deadline) {
+    if (deadline !== undefined && performance.now() >= deadline) {
       return {
         ok: false,
         abortedReason: "timeout",
@@ -76,10 +123,22 @@ export async function runGuardedBatch(
     const step = steps[i];
     const st = performance.now();
     try {
-      const value = await step.run();
-      results.push({ index: i, label: step.label, ok: true, ms: performance.now() - st, value });
+      const value = await raceWithGuard(step.run(), deadline, opts.signal);
+      results.push({ index: i, label: step.label, ok: true, status: "completed", ms: performance.now() - st, value });
     } catch (e: any) {
-      results.push({ index: i, label: step.label, ok: false, ms: performance.now() - st, error: e?.message ?? String(e) });
+      if (e instanceof DeadlineError) {
+        // Step was in-flight when deadline/abort fired: mark outcome unknown so callers do not blindly retry.
+        results.push({ index: i, label: step.label, ok: false, status: "unknown", ms: performance.now() - st, error: e.message });
+        return {
+          ok: false,
+          abortedReason: e.reason,
+          expectedRevision: opts.expectedRevision,
+          actualRevision: opts.currentRevision(),
+          steps: results,
+          totalMs: performance.now() - t0,
+        };
+      }
+      results.push({ index: i, label: step.label, ok: false, status: "failed", ms: performance.now() - st, error: e?.message ?? String(e) });
       return {
         ok: false,
         abortedReason: "step_failed",
@@ -93,7 +152,7 @@ export async function runGuardedBatch(
 
   if (opts.finalObservation) {
     try {
-      const observation = await opts.finalObservation();
+      const observation = await raceWithGuard(opts.finalObservation(), deadline, opts.signal);
       return {
         ok: true,
         expectedRevision: opts.expectedRevision,
