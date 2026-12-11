@@ -124,6 +124,7 @@ export type CheckOutcome = {
   visualBase64?: string;
   visualDiffRatio?: number;
   suppressedBy?: "confirm" | "cooldown";
+  fallbackReason?: string;
   nextCheckAt: number;
   backoffMs: number;
   retryAfterMs?: number;
@@ -1084,7 +1085,19 @@ type FetchResult = {
   discoveredApiHeaders?: Record<string, string>;
   visualBase64?: string;
   visualDiffRatio?: number;
+  fallbackReason?: string;
 };
+
+/** Validate whether a discovered API response matches the rendered reference value for safe Tier 2 replay (#20). */
+export function validateApiPromotion(
+  renderedValue: string,
+  apiValue: string,
+  method = "GET",
+): { promoted: boolean; reason?: string } {
+  if (method.toUpperCase() !== "GET") return { promoted: false, reason: "non-get" };
+  if (normalizeValue(renderedValue) !== normalizeValue(apiValue)) return { promoted: false, reason: "value-drift" };
+  return { promoted: true };
+}
 
 function needsBrowserRender(w: Watch): boolean {
   return w.render || w.extract.mode === "js" || w.extract.mode === "snapshot" || w.extract.mode === "visual" || !!w.waitFor || !!w.script;
@@ -1103,7 +1116,12 @@ async function fetchWatchDetailed(w: Watch, opts: WatchCheckOptions = {}): Promi
 
   // Tier 2: Network API watch — try previously discovered JSON API over direct authenticated HTTP first (~50ms, 0 MB Chrome)!
   // Works even when --render is set (unless a custom --script must run in-browser), using encrypted captured SPA auth headers + cookies.
+  let fallbackReason: string | undefined;
   const methodOk = !w.discoveredApiMethod || w.discoveredApiMethod.toUpperCase() === "GET";
+  if (w.kind === "page" && w.extract.mode === "network" && w.discoveredApiUrl) {
+    if (w.script) fallbackReason = "scripted";
+    else if (!methodOk) fallbackReason = "non-get";
+  }
   if (w.kind === "page" && w.extract.mode === "network" && w.discoveredApiUrl && methodOk && !w.script) {
     try {
       const capturedHeaders = loadWatchApiHeaders(w.name);
@@ -1118,7 +1136,8 @@ async function fetchWatchDetailed(w: Watch, opts: WatchCheckOptions = {}): Promi
       }
       const val = w.extract.path ? truncateBytes(extractJson(res.body, w.extract.path), MAX_VALUE_BYTES) : normalizeValue(res.body);
       return { value: val, tier: "api-http", etag: res.etag, lastModified: res.lastModified };
-    } catch {
+    } catch (e: any) {
+      fallbackReason = e?.status === 401 || e?.status === 403 ? `http-${e.status}` : "api-http-error";
       // Fall through to Tier 3 isolated Chrome render to refresh Bearer tokens / rediscover via full page!
     }
   }
@@ -1304,6 +1323,7 @@ export async function checkWatch(w: Watch, opts: WatchCheckOptions = {}): Promis
       visualDiffRatio: res.visualDiffRatio,
       reauthenticated,
       suppressedBy,
+      fallbackReason: res.fallbackReason,
       nextCheckAt: at + w.everySeconds * 1000, backoffMs: 0,
       watchId: w.id, attemptToken: w.attemptToken, configVersion: w.configVersion,
     };

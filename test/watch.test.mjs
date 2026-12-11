@@ -599,3 +599,11 @@ test("foreground renews the active attempt and suppresses a result invalidated b
   assert.equal(shown, 0);
   assert.equal(readWatchFile().file.watches[0].lastValue, "baseline");
 });
+
+
+test("validateApiPromotion enforces read-only GET and normalized value parity (#20)", async () => {
+  const { validateApiPromotion } = await import("../dist/watch.js");
+  assert.deepEqual(validateApiPromotion("In Stock  $19.99", "In Stock $19.99", "GET"), { promoted: true });
+  assert.deepEqual(validateApiPromotion("In Stock", "In Stock", "POST"), { promoted: false, reason: "non-get" });
+  assert.deepEqual(validateApiPromotion("In Stock", "Out of Stock", "GET"), { promoted: false, reason: "value-drift" });
+});
