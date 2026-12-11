@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { cookieHeaderForUrl, getVaultEntry } from "./auth.js";
 import { normalizeHost, type Browser, type NetRequest } from "./browser.js";
 import { stateDir } from "./paths.js";
+import { recoverLocator, type LocatorCandidate, type LocatorFingerprint } from "./locator-recovery.js";
 
 export type CapturedRequest = {
   id: string;
@@ -46,7 +47,7 @@ export type SavedFlow = {
     expectedKeys?: string[];
     expectedArray?: boolean;
   };
-  steps: { argv: string[] }[];
+  steps: { argv: string[]; fingerprint?: LocatorFingerprint }[];
   createdAt: string;
   updatedAt: string;
 };
@@ -354,6 +355,8 @@ export async function runSavedFlow(opts: {
   timeoutMs?: number;
   browser?: Browser;
   replayCommand?: (argv: string[]) => Promise<string>;
+  /** Opt-in conservative UI locator recovery provider for replay steps with recorded fingerprints (#26). */
+  collectCandidates?: () => Promise<{ origin: string; frame?: string; candidates: LocatorCandidate[] }>;
 }): Promise<{ tier: FlowTier; verified: boolean; data: unknown; ms: number }> {
   const t0 = Date.now();
   const flow = loadFlow(opts.name);
@@ -429,7 +432,25 @@ export async function runSavedFlow(opts: {
         for (const s of flow.steps) {
           if (Date.now() > deadline) throw new Error(`flow "${flow.name}" timed out during replay`);
           const argv = s.argv.map((a) => applyParams(a, params, false));
-          lastOut = await opts.replayCommand(argv);
+          try {
+            lastOut = await opts.replayCommand(argv);
+          } catch (stepErr) {
+            // Opt-in conservative recovery when original UI locator fails and a fingerprint was recorded.
+            if (s.fingerprint && opts.collectCandidates && argv.length >= 2) {
+              const ctx = await opts.collectCandidates();
+              const rec = recoverLocator(s.fingerprint, ctx.candidates, {
+                expectedOrigin: flow.origin,
+                currentOrigin: ctx.origin,
+                currentFrame: ctx.frame,
+              });
+              if (rec.recovered && rec.candidate) {
+                const healedArgv = [argv[0], rec.candidate.selector, ...argv.slice(2)];
+                lastOut = await opts.replayCommand(healedArgv);
+                continue;
+              }
+            }
+            throw stepErr;
+          }
         }
         flow.preferredTier = "replay";
         flow.verified = true;
