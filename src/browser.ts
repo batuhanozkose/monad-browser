@@ -261,6 +261,7 @@ export class Browser {
   private contextPool?: ContextPool<string>;
   private lastProfile?: ProfileSummary;
   private flightRecorder?: FlightRecorder;
+  private observeHub = new ObserveHub<string>();
 
   constructor(private opts: BrowserOptions = {}) {
     if (opts.allowedDomains !== undefined) {
@@ -1021,36 +1022,80 @@ export class Browser {
     return Array.isArray(res) ? res : [];
   }
 
-  /** Observe scoped selector/page text changes via ObserveHub (#21). */
-  async observe(opts: { selector?: string; count?: number; intervalMs?: number; timeoutMs?: number } = {}): Promise<ObserveEvent<string>[]> {
+  /** Observe scoped selector/page text changes via event-driven MutationObserver + CDP Runtime.addBinding (#21). */
+  async observe(opts: {
+    selector?: string;
+    count?: number;
+    intervalMs?: number;
+    timeoutMs?: number;
+    onEvent?: (ev: ObserveEvent<string>) => void;
+    signal?: AbortSignal;
+  } = {}): Promise<ObserveEvent<string>[]> {
     const tab = this.tab();
     await this.ensureLive(tab);
     const selector = opts.selector?.trim() || "";
     const targetCount = Math.max(1, Math.floor(opts.count ?? 2));
-    const intervalMs = Math.max(25, Math.floor(opts.intervalMs ?? 150));
     const timeoutMs = Math.max(100, Math.floor(opts.timeoutMs ?? 5000));
-    const topic = `${tab.targetId}:${selector || "body"}`;
-    const hub = new ObserveHub<string>();
+    const obsId = `obs_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const topic = `${tab.targetId}:${selector || "body"}:${obsId}`;
     const collected: ObserveEvent<string>[] = [];
-    const sub = hub.subscribe(topic, (ev) => { collected.push(ev); });
-    const deadline = Date.now() + timeoutMs;
-    const expr = selector
-      ? `(() => { const el = document.querySelector(${JSON.stringify(selector)}); return el ? (el.innerText ?? el.textContent ?? "").trim() : ""; })()`
-      : `(() => (document.body?.innerText ?? "").trim())()`;
-    try {
-      while (collected.length < targetCount && Date.now() <= deadline) {
-        const val = String((await this.evaluate(expr)) ?? "");
-        hub.publish(topic, val);
-        if (collected.length >= targetCount) break;
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) break;
-        await sleep(Math.min(intervalMs, remaining));
-      }
-      return collected;
-    } finally {
-      sub.unsubscribe();
-      hub.clear();
-    }
+
+    await this.cdp.send("Runtime.addBinding", { name: "__monadObserveEmit" }, tab.sessionId);
+
+    return new Promise<ObserveEvent<string>[]>((resolve) => {
+      let finished = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let unsubBinding: (() => void) | undefined;
+
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        if (timer) clearTimeout(timer);
+        opts.signal?.removeEventListener("abort", finish);
+        unsubBinding?.();
+        sub.unsubscribe();
+        void this.evaluate(`(() => { const m = window.__monadObservers; if (m && m[${JSON.stringify(obsId)}]) { m[${JSON.stringify(obsId)}].disconnect(); delete m[${JSON.stringify(obsId)}]; } })()`).catch(() => {});
+        resolve(collected);
+      };
+
+      const sub = this.observeHub.subscribe(topic, (ev) => {
+        collected.push(ev);
+        try { opts.onEvent?.(ev); } catch { /* isolate callback errors */ }
+        if (collected.length >= targetCount) finish();
+      });
+
+      unsubBinding = this.cdp.on("Runtime.bindingCalled", (p: any, sid?: string) => {
+        if (sid !== tab.sessionId || p?.name !== "__monadObserveEmit") return;
+        try {
+          const msg = JSON.parse(String(p.payload ?? "{}"));
+          if (msg.id !== obsId) return;
+          this.observeHub.publish(topic, String(msg.value ?? ""));
+        } catch { /* ignore malformed */ }
+      });
+
+      if (opts.signal?.aborted) { finish(); return; }
+      opts.signal?.addEventListener("abort", finish, { once: true });
+      timer = setTimeout(finish, timeoutMs);
+      if (typeof timer.unref === "function") timer.unref();
+
+      const setupExpr = `(() => {
+        const obsId = ${JSON.stringify(obsId)};
+        const sel = ${JSON.stringify(selector)};
+        const read = () => {
+          const el = sel ? document.querySelector(sel) : document.body;
+          return el ? (el.innerText ?? el.textContent ?? "").trim() : "";
+        };
+        const emit = () => {
+          try { window.__monadObserveEmit(JSON.stringify({ id: obsId, value: read() })); } catch {}
+        };
+        const mo = new MutationObserver(() => emit());
+        mo.observe(document.documentElement || document, { subtree: true, childList: true, characterData: true, attributes: true });
+        window.__monadObservers = window.__monadObservers || {};
+        window.__monadObservers[obsId] = mo;
+        emit();
+      })()`;
+      void this.evaluate(setupExpr).catch(() => finish());
+    });
   }
 
   /** Raw snapshot text with no header or diff bookkeeping (used by `diff url` and baseline diffs). */
