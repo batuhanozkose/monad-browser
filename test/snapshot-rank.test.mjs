@@ -41,6 +41,11 @@ test("Browser.snapshot with focus and budget ranks live Chrome snapshot (#24)", 
     const ranked = await b.snapshot({ focus: "ödeme", budget: 80, priority: "interactive" });
     assert.ok(ranked.includes("Ödeme Yap"), "focused button kept in ranked Chrome snapshot");
     assert.ok(ranked.includes("omitted"), "filler paragraphs omitted");
+
+    // Reproducer from follow-up review: --budget 32 --json MUST apply ranking to JSON .tree too
+    const rankedJson = JSON.parse(await b.snapshot({ budget: 32, json: true }));
+    assert.equal(rankedJson.kind, "full");
+    assert.ok(Math.ceil(rankedJson.tree.length / 4) <= 32, `JSON .tree exceeded 32-token budget: ${rankedJson.tree.length} chars`);
   } finally {
     await b.close();
     await new Promise((r) => srv.close(r));

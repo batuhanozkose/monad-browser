@@ -855,21 +855,22 @@ export class Browser {
         : takeSnapshot(this.cdp, tab.sessionId, tab.refs, snapOpts, tab.oopifs),
       prof ? prof.measure("info", () => this.info()) : this.info(),
     ]);
-    if (prof) {
-      prof.addCounter("refs", res.refCount);
-      prof.addCounter("lines", res.lines);
-      this.lastProfile = prof.summary();
-    }
     const extra: string[] = [];
     if (this.dialogs.length) extra.push(`dialogs: ${this.dialogs.splice(0).join(" | ")}`);
     if (webmcp) extra.push(`webmcp: tools available (run \`mb webmcp list\`)`);
     const head = `# ${title} — ${url}\n${extra.length ? extra.join("\n") + "\n" : ""}`;
+    const treeText = (opts.focus || opts.budget)
+      ? (prof
+        ? await prof.measure("rank", async () => rankSnapshotLines(res.text, { focus: opts.focus, budgetTokens: opts.budget, priority: opts.priority }).text)
+        : rankSnapshotLines(res.text, { focus: opts.focus, budgetTokens: opts.budget, priority: opts.priority }).text)
+      : res.text;
     const key = JSON.stringify([
       url, !!opts.interactive, opts.maxText ?? 80, opts.maxLines ?? DEFAULT_MAX_LINES,
       opts.compact ?? null, opts.maxInline ?? null, opts.maxProse ?? null,
       !!opts.viewportOnly, opts.selector ?? null, opts.rootRef ?? null,
+      opts.focus ?? null, opts.budget ?? null, opts.priority ?? null,
     ]);
-    const lines = res.text.split("\n");
+    const lines = treeText.split("\n");
     const prev = !opts.full && tab.last?.key === key ? tab.last : undefined;
     const rev = ++tab.rev;
     tab.last = { key, lines, rev };
@@ -883,40 +884,55 @@ export class Browser {
         ok: true,
       });
     }
-    if (preVersion !== undefined && !extra.length && await this.docVersion() === preVersion && tab.last?.rev === rev) {
-      tab.cache = { at: Date.now(), version: preVersion, sig, text: head + res.text };
+    if (preVersion !== undefined && !extra.length && !opts.focus && !opts.budget && await this.docVersion() === preVersion && tab.last?.rev === rev) {
+      tab.cache = { at: Date.now(), version: preVersion, sig, text: head + treeText };
     }
+    const finalize = (result: string) => {
+      if (prof) {
+        prof.addCounter("refs", res.refCount);
+        prof.addCounter("lines", lines.length);
+        prof.addCounter("outputBytes", Buffer.byteLength(result));
+        this.lastProfile = prof.summary();
+      }
+      return result;
+    };
     if (opts.diff && prev) {
       if (opts.json) {
-        const change: TreeChange = treeChange(prev.lines, lines);
-        if (change.deleteCount === 0 && change.lines.length === 0) {
-          return JSON.stringify({ kind: "unchanged", revision: rev });
-        }
-        if (change.lines.length < lines.length) {
-          const delta = JSON.stringify({ kind: "delta", baseRevision: prev.rev, revision: rev, treeChange: change });
-          const full = JSON.stringify({ kind: "full", revision: rev, tree: res.text });
-          return Buffer.byteLength(delta) < Buffer.byteLength(full) * 0.7 ? delta : full;
-        }
+        const computeJsonDiff = () => {
+          const change: TreeChange = treeChange(prev.lines, lines);
+          if (change.deleteCount === 0 && change.lines.length === 0) {
+            return JSON.stringify({ kind: "unchanged", revision: rev });
+          }
+          if (change.lines.length < lines.length) {
+            const delta = JSON.stringify({ kind: "delta", baseRevision: prev.rev, revision: rev, treeChange: change });
+            const full = JSON.stringify({ kind: "full", revision: rev, tree: treeText });
+            return Buffer.byteLength(delta) < Buffer.byteLength(full) * 0.7 ? delta : full;
+          }
+          return undefined;
+        };
+        const out = prof ? await prof.measure("diff", async () => computeJsonDiff()) : computeJsonDiff();
+        if (out !== undefined) return finalize(out);
       } else {
-        // Bound Myers edit distance so full-page churn bails in <1 ms instead of allocating tens of MB.
-        const maxD = Math.max(64, Math.ceil(Math.max(prev.lines.length, lines.length) * 0.7));
-        const d = renderDiff(prev.lines, lines, { maxD });
-        if (!d.aborted) {
-          if (!d.added && !d.removed) {
-            return `unchanged rev ${rev}${extra.length ? `\n${extra.join("\n")}` : ""}`;
+        const computeTextDiff = () => {
+          // Bound Myers edit distance so full-page churn bails in <1 ms instead of allocating tens of MB.
+          const maxD = Math.max(64, Math.ceil(Math.max(prev.lines.length, lines.length) * 0.7));
+          const d = renderDiff(prev.lines, lines, { maxD });
+          if (!d.aborted) {
+            if (!d.added && !d.removed) {
+              return `unchanged rev ${rev}${extra.length ? `\n${extra.join("\n")}` : ""}`;
+            }
+            if (d.text.length < treeText.length * 0.7) {
+              return `${head}(diff rev ${prev.rev}→${rev}: +${d.added} -${d.removed}, ${d.same} unchanged)\n${d.text}`;
+            }
           }
-          if (d.text.length < res.text.length * 0.7) {
-            return `${head}(diff rev ${prev.rev}→${rev}: +${d.added} -${d.removed}, ${d.same} unchanged)\n${d.text}`;
-          }
-        }
+          return undefined;
+        };
+        const out = prof ? await prof.measure("diff", async () => computeTextDiff()) : computeTextDiff();
+        if (out !== undefined) return finalize(out);
       }
     }
-    if (opts.json) return JSON.stringify({ kind: "full", revision: rev, tree: res.text });
-    const fullOut = head + res.text;
-    if (opts.focus || opts.budget) {
-      return rankSnapshotLines(fullOut, { focus: opts.focus, budgetTokens: opts.budget, priority: opts.priority }).text;
-    }
-    return fullOut;
+    if (opts.json) return finalize(JSON.stringify({ kind: "full", revision: rev, tree: treeText }));
+    return finalize(head + treeText);
   }
 
   /** Current tab's bounded AX SnapshotIndex stats (#19). */

@@ -105,9 +105,9 @@ export const COMMANDS: Record<string, Cmd> = {
     },
   },
   snapshot: {
-    usage: "snapshot [-i] [-d] [--full] [--json] [--viewport] [--selector CSS] [--root @ref] [--focus TEXT] [--budget TOKENS] [--priority interactive|content] [--max-lines N] [--max-text N] [--cache] [--cache-ms N]   accessibility snapshot with @refs (-i: interactive only, -d: only what changed, --viewport: visible screen only, --selector/--root: subtree, --focus/--budget: ranked under token budget)",
+    usage: "snapshot [-i] [-d] [--full] [--json] [--viewport] [--selector CSS] [--root @ref] [--focus TEXT] [--budget TOKENS] [--priority interactive|content] [--profile] [--max-lines N] [--max-text N] [--cache] [--cache-ms N]   accessibility snapshot with @refs (-i: interactive only, -d: only what changed, --viewport: visible screen only, --selector/--root: subtree, --focus/--budget: ranked under token budget, --profile: append phase timings)",
     async run(ctx, _a, flags) {
-      return ctx.browser.snapshot({
+      const out = await ctx.browser.snapshot({
         interactive: !!flags.interactive, diff: !!flags.diff, full: !!flags.full, json: !!flags.json,
         viewportOnly: !!flags.viewport || !!flags["viewport-only"],
         selector: typeof flags.selector === "string" ? flags.selector : undefined,
@@ -120,6 +120,17 @@ export const COMMANDS: Record<string, Cmd> = {
         maxLines: num(flags["max-lines"], DEFAULT_MAX_LINES), maxText: num(flags["max-text"], 80),
         cacheMs: flags.cache || flags["cache-ms"] !== undefined ? num(flags["cache-ms"], 500) : undefined,
       });
+      if (flags.profile) {
+        const prof = ctx.browser.lastSnapshotProfile();
+        if (prof) {
+          if (flags.json) {
+            try { return JSON.stringify({ ...JSON.parse(out), profile: prof }); } catch { /* fall through */ }
+          }
+          const spans = prof.spans.map((s) => `${s.name}:${s.durationMs.toFixed(1)}ms`).join(",");
+          return `${out}\n# profile: wall=${prof.wallMs.toFixed(1)}ms spans=[${spans}] heap=${(prof.heapUsedBytes / 1048576).toFixed(1)}MB rss=${(prof.rssBytes / 1048576).toFixed(1)}MB`;
+        }
+      }
+      return out;
     },
   },
   click: {

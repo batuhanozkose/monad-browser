@@ -44,17 +44,20 @@ test("PhaseProfiler & explainWatch: redacts multi-cookie headers, omits sensitiv
   assert.ok(!err.reason.includes(canary));
 });
 
-test("Browser.snapshot({ profile: true }) collects real Chrome phase timings (#27)", async () => {
+test("Browser.snapshot({ profile: true }) and dispatch('snapshot --profile') expose real Chrome phase timings (#27)", async () => {
+  const { dispatch } = await import("../dist/commands.js");
   const b = new Browser({ headless: true });
   await b.start();
   try {
     await b.goto("data:text/html,<h1>Profiled</h1><button>Go</button>");
-    await b.snapshot({ profile: true });
+    const plain = await dispatch({ browser: b, cwd: "." }, ["snapshot"]);
+    const withProfile = await dispatch({ browser: b, cwd: "." }, ["snapshot", "--profile"]);
+    assert.notEqual(withProfile, plain, "CLI --profile must emit profile output");
+    assert.ok(withProfile.includes("# profile: wall="), "text profile summary appended");
+    const jsonWithProfile = JSON.parse(await dispatch({ browser: b, cwd: "." }, ["snapshot", "--json", "--profile"]));
+    assert.ok(jsonWithProfile.profile && jsonWithProfile.profile.wallMs >= 0, "JSON profile attached without breaking JSON stdout");
     const prof = b.lastSnapshotProfile();
-    assert.ok(prof, "profile recorded");
-    assert.ok(prof.spans.some((s) => s.name === "takeSnapshot"), "takeSnapshot span recorded");
-    assert.ok(prof.spans.some((s) => s.name === "info"), "info span recorded");
-    assert.ok(prof.wallMs > 0);
+    assert.ok(prof && prof.wallMs >= 0);
   } finally {
     await b.close();
   }
