@@ -269,7 +269,7 @@ parent; `mb snapshot -d` does the same on demand.
 
 The baseline is per tab **and option set**: a snapshot taken with `--max-text 20` is never diffed
 against one taken with the default. `--full` returns a full snapshot and resets the baseline;
-`--json` returns a compact machine-applicable form instead of text:
+`--json` alone returns the full tree. `-d --json` returns `unchanged`, a compact `delta` when smaller, or a replacement `full` tree:
 
 ```jsonc
 {"kind":"delta","baseRevision":3,"revision":4,"treeChange":{"startLine":0,"deleteCount":1,"lines":["…"]}}
@@ -277,6 +277,22 @@ against one taken with the default. `--full` returns a full snapshot and resets 
 
 `diff snapshot [--baseline file]` compares against the last snapshot or a saved file;
 `diff url <a> <b>` compares two pages.
+
+Apply a JSON delta only to its `baseRevision`. If you miss a revision, request `mb snapshot --full --json` and replace your baseline. Text diffs bound Myers memory and skip disjoint replacements. JSON deltas use one contiguous replacement, which can include unchanged lines between edits.
+
+On simple documents, a verified unchanged read can skip the accessibility tree. For up to 16 local `aria-label` edits on buttons or textboxes, the browser can refresh individual nodes. Text changes, silent form value changes and uncertain dependencies require a fresh tree. `--full` always recaptures.
+
+### Choose the smallest observation
+
+```sh
+mb snapshot --focus 'shipping address' --budget 400 --priority interactive --json --profile
+mb query '.product' --field 'title=h2' --field 'url=a@href' --limit 20
+mb observe --selector '#status' --count 3 --timeout 5000 --jsonl
+```
+
+Ranking preserves document order and refs. `--priority` accepts `interactive` or `content` with `--focus` or `--budget`. The estimated budget covers the ranked tree, including omission markers, not headers, JSON or diagnostics. It uses four characters per token, a minimum of 16 tokens and a default of 800 when only focus is set. `snapshot --profile` adds phase timings and process memory; `mb --profile NAME open URL` selects a Chrome profile instead.
+
+`query` returns one row per root (default limit 500, maximum 10,000). Repeat `--field` for text or an attribute; missing matches return `null`. `observe` counts the initial value and subsequent distinct changes. The CLI streams until the count or timeout (defaults: 2 events, 5 seconds). Node, C11 and Go use the same streaming path. When a slow reader falls behind, `dropped` counts skipped events before the next JSONL revision. Read the current state again if you need to reconcile a gap.
 
 <p align="center"><img src="assets/terminal-diff.svg" alt="diff snapshots for a click and a fill" width="60%"/></p>
 
@@ -357,7 +373,7 @@ width for tests or unusual multiplexers. The ASCII set never changes meaning: `o
 | Command | What it does |
 | --- | --- |
 | `open <url> [-s] [-i]` | navigate the current tab (aliases `goto`, `navigate`) |
-| `snapshot [-i] [-d] [--full] [--json] [--focus TEXT] [--budget N] [--profile] [--max-lines N] [--max-text N] [--cache] [--cache-ms N]` | accessibility snapshot with `@N` refs. `--focus`/`--budget` ranks task-relevant lines under a strict token budget; `--profile` collects phase timings. Diff and JSON can reuse a verified unchanged tree on simple documents; `--full` always recaptures. |
+| `snapshot [-i] [-d] [--full] [--json] [--viewport] [--selector CSS] [--root @ref] [--focus TEXT] [--budget N] [--priority interactive\|content] [--profile] [--max-lines N] [--max-text N] [--cache] [--cache-ms N]` | Accessibility tree with `@N` refs. Rank under an estimated token budget or collect phase timings. Diff and JSON can reuse a verified unchanged tree; `--full` always recaptures. |
 | `query <root> --field name=sel[@attr] [--limit N]` | extract structured JSON records in a single browser round trip (rejects duplicate/special field names) |
 | `observe [--selector CSS] [--count N] [--timeout MS] [--jsonl]` | Stream revisioned DOM changes. Slow CLI readers can see `dropped` counts in JSONL. MCP returns a single response. |
 | `click <target> [--button right] [--count 2] [--new-tab] [-s]` | click, auto-waiting |
@@ -375,7 +391,7 @@ width for tests or unusual multiplexers. The ASCII set never changes meaning: `o
 | `find <role\|text\|label\|placeholder\|alt\|title\|testid\|first\|last\|nth> …` | semantic locator + action |
 | `text [target] [--max N]` | visible text of the page or an element |
 | `read [url] [--outline] [--filter T] [--raw] [--require-md] [--llms index\|full] [--timeout ms]` | markdown/text; URL reads do not launch Chrome |
-| `watch add\|list\|check\|remove\|logs\|run` | condition-gated page / RSS / GitHub release watchers (no Chrome by default) |
+| `watch add\|test\|list\|check\|explain\|pause\|resume\|edit\|remove\|logs\|history\|run` | condition-gated page / RSS / GitHub release watchers (no Chrome by default) |
 | `screenshot [path] [--full] [--on @ref] [--jpeg] [--format png\|jpeg] [--quality N] [--annotate] [--if-changed] [--dir D]` | image of the viewport/page/element |
 | `diff snapshot [--baseline file] [-i]` · `diff url <a> <b> [-i]` | compare states or pages |
 | `back` · `forward` · `reload` | history & reload |
@@ -386,13 +402,13 @@ width for tests or unusual multiplexers. The ASCII set never changes meaning: `o
 | `dialog status\|accept\|dismiss` | handle dialogs when `--no-auto-dialog` is set |
 | `state save <file>` · `state load <file>` | cookies + storage (log in once, reuse everywhere) |
 | `tabs` · `tab <n> \| tab new [url] \| tab close [n]` | tab management |
-| `console` · `profiler start\|stop` · `trace start\|stop` | page errors/warnings · CPU profile · DevTools trace |
+| `console` · `profiler start\|stop` · `trace start\|stop [path]` | page errors/warnings · CPU profile · DevTools trace plus `<path>.flight.jsonl` |
 | `block <image,font,media,stylesheet\|none>` | block resource types for new tabs |
 | `url` · `cdp <Domain.method> [json]` | current title/url · raw CDP on the current tab |
 | `run '<js>' \| run --file f.js \| run -` | one-turn multi-step plan (includes `fetch()`, `chooseFiles()`, `paste()`, `receipt()`, `tabKeep()`, `authLogin()`, `flowRun()`, `webmcpInvoke()`) |
 | `auth capture\|save\|login\|save-session\|list\|show\|delete` | AES-256-GCM encrypted auth vault & human-in-the-loop SSO/2FA session capture |
 | `profiles [--json]` | list local Chrome/Brave/Edge/Arc profiles for safe `--profile <name>` reuse |
-| `flow record\|steps\|save\|run\|list\|show\|delete` | record once, replay via direct HTTP -> in-page fetch -> UI fallback |
+| `flow record\|steps\|save\|run\|list\|show\|delete` | `flow record start [--recover]` starts capture. Replay tries HTTP, in-page fetch or UI according to the saved tier. |
 | `webmcp list\|invoke` | auto-discover and call page `navigator.modelContext` WebMCP tools |
 | `live [start\|stop\|status] [--port 4848]` | zero-dep local screencast live view & interactive remote human handoff |
 | `choose-files <trigger> <file...>` | click a dynamic file-chooser trigger and attach files |
@@ -549,8 +565,7 @@ Both hooks are off by default and run **only after a condition fires**:
   `monad-browser.json` / `~/.monad-browser/config.json`). The body is the fired diff; the `Title`
   header is `watch: <name>`. This works with ntfy and similar services.
 
-`--render` opts a page watcher into Chrome for JavaScript-heavy pages; the check opens a throwaway
-tab and restores the tab that was active. It is the only watch path that needs Chrome.
+`--render`, network discovery and revalidation, scripts and visual checks use isolated Chrome contexts. Watch periodically revalidates promoted endpoints after an hour. Use `mb watch explain NAME --json` to read `lastTier`, `lastFallbackReason`, confirmation progress, cooldown or backoff without running a check. A mismatch restores rendering instead of firing on the unverified API value.
 
 ## MCP server
 
@@ -568,8 +583,16 @@ claude mcp add monad-browser -- mb mcp
 { "mcpServers": { "monad-browser": { "command": "mb", "args": ["mcp"] } } }
 ```
 
-The whole schema costs ~1.3k tokens loaded into every request — 2.9×–4.3× less than the Playwright
-and Chrome DevTools MCP servers, and ~10× less than agent-browser's core profile (12.7k).
+Use `browser_snapshot` for `interactive`, `diff`, `full`, `json`, `viewport`, `selector` and `root`. For ranked snapshots, structured queries and Watch diagnostics, pass an argv array to `browser_command`:
+
+```jsonl
+{"argv":["snapshot","--focus","checkout","--budget","300","--priority","content"]}
+{"argv":["query","article","--field","title=h2"]}
+{"argv":["observe","--selector","#status","--count","2","--jsonl"]}
+{"argv":["watch","explain","prices","--json"]}
+```
+
+MCP returns collected observations in one response. Use the CLI for live JSONL and snapshot `--profile` because MCP blocks the global profile flag. `browser_run` executes JavaScript plans; revision-guarded batches are an SDK API.
 
 ## Agent skill
 
@@ -630,6 +653,24 @@ await browser.goto("https://example.com");
 console.log(await browser.snapshot({ viewportOnly: true }));
 await browser.close();
 ```
+
+### Guard side effects and inspect revisions
+
+With a started browser on an open page:
+
+```ts
+const { revision } = JSON.parse(await browser.snapshot({ json: true, full: true }));
+const result = await browser.runBatch([
+  { label: "expand details", run: () => browser.click("#details") },
+], { expectedRevision: revision, observe: true, timeoutMs: 5000 });
+console.log(result.steps, result.observation, result.abortedReason);
+```
+
+The guard checks the tab's snapshot revision, not every DOM mutation. Pass functions, not already-running promises. A timeout or abort during a step can leave its effect `unknown`. Inspect the page before retrying. Completed receipts survive a failed final observation.
+
+`browser.query()` returns rows, and `browser.observe({ onEvent, streamOnly: true })` delivers events without retaining the whole stream. `browser.snapshot({ profile: true })` populates `browser.lastSnapshotProfile()`. `mb trace start` followed by `mb trace stop trace.json` writes a Chrome trace and a bounded `trace.json.flight.jsonl` summary of trace boundaries and captured snapshots. Inspect it with `browser.flightEvents()` or `browser.flightJsonl()` in the recording session. The summary is redacted, not a complete action log. Treat raw Chrome traces as sensitive.
+
+`new Browser({ warmContexts: 2 })` opts isolated renders into a pool of pristine contexts. Used contexts are disposed, not shared between renders. Leave it disabled unless [your measurements](BENCHMARK.md) justify the memory cost.
 
 ## Environment variables
 
@@ -703,15 +744,17 @@ npm run build             # tsc -p tsconfig.json  -> dist/ (+ .d.ts declarations
 npm run build:native:host # compile the 36 KB C11 thin client with cc/clang
 npm run build:native      # cross-compile all release binaries (C11 host or Go multi-arch)
 npm run pack:platforms    # generate per-platform @monad-browser/<os>-<arch> packages
-npm test                  # build + 102 unit, UI, Watch 2.0, v0.3 & e2e tests
+npm test                  # build + unit, UI, Watch, SDK and Chrome integration tests
 npm run test:matrix       # every command through bash/pwsh/cmd against real Chrome
 ```
 
-CI runs typecheck, build and all 102 unit + e2e + v0.3 tests on Ubuntu, macOS arm64, macOS x64 and
+CI runs typecheck, build and the test suite on Ubuntu, macOS arm64, macOS x64 and
 Windows; compiles both the C11 (`native/c/mb.c`) and Go (`native/main.go`) thin clients; and runs
-the 259-step cross-shell command matrix ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
+the cross-shell command matrix ([.github/workflows/ci.yml](.github/workflows/ci.yml)), including `query` and `observe`.
 
 ## Status & roadmap
+
+**On main since the 0.3.4 baseline:** bounded diffs, verified and incremental snapshots, ranked output, structured queries, streamed observations, guarded SDK batches, isolated context prewarming, Watch scheduling and API validation, opt-in button recovery, snapshot profiles and trace summaries. See [local measurements and their limits](BENCHMARK.md). These changes do not imply a new npm release.
 
 **v0.3.0.** Done: 36 KB C11 native thin client (~2 ms warm calls, full TTY UI parity), event-driven
 CDP pipelining (~5 ms warm click), zero-leak isolated `BrowserContext` engine, Shadow DOM piercing,

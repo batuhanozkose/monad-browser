@@ -7,6 +7,7 @@ commands:
   add <url|owner/repo>   create a watcher and store its baseline
       --kind page|rss|release        default: inferred from the source
       --extract <spec>               text | css:<sel> | json:<path> | network:<glob>[:<path>] | js:<expr> | snapshot | visual[:<sel>]
+                                     network: direct GET polling requires two matching rendered checks
       --condition <expr>             default: changed
       --every <duration>             required; 30s, 5m, 1h, 1d
       --name <name>                  default: derived from source + extraction
@@ -34,9 +35,10 @@ commands:
   pause <name>           disable scheduled checks for a watcher
   resume <name>          re-enable scheduled checks for a watcher
   edit <name> [flags]    update interval, condition, extract, auth, hooks, etc.
+                         changing auth, profile, headers, extraction or render settings resets API trust
   remove <name>          delete a watcher and its logs
   logs [name]            recent fired/error/auth-expired/baseline events
-  explain <name>         explain scheduling/tier/backoff/cooldown state without triggering a check
+  explain <name> [--json]  show tier, fallback, scheduling, confirmation and cooldown without a check
   history <name>         recent extracted value timeline (trend)
   run [--json] [--browser-idle 60s] [--low-memory]
                          foreground loop for CI/systemd; idle Chrome sleeps after 60s (Ctrl-C to stop)

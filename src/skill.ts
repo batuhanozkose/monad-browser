@@ -66,14 +66,17 @@ element is visible, stable, enabled and not covered; form commands enforce stric
 - Attach to running Chrome: \`mb --auto-connect open <url>\` (user tabs are protected unless \`--force\`).
 - Domain containment: \`mb --allowed-domains example.com,api.example.com open ...\`.
 - Saved Flows (HTTP -> page fetch -> UI replay): \`mb flow record start\`, \`mb flow save <name> --param k=v\`, \`mb flow run <name> --param k=v --where ... --fields ... --limit N\`.
+  Only for reversible clicks with non-sensitive labels, \`mb flow record start --recover\` saves button IDs and labels for same-origin recovery. See \`mb skills get flows\`.
 - WebMCP tools: \`mb webmcp list\`, \`mb webmcp invoke <tool> '{...}'\` (auto-announced in snapshots).
 - Live viewer / remote handoff: \`mb live start --port 4848\`, \`mb live stop\`.
 - Scoped snapshots: \`mb snapshot --viewport\`, \`mb snapshot --selector <css>\`, \`mb snapshot --root @N\`.
 
 ## Other commands
-- \`mb snapshot -i\` interactive only; \`-d\` only changes; \`--full\` resets baseline; \`--viewport\` visible screen only; \`--focus TEXT --budget N\` ranks task-relevant lines under a token budget; \`--profile\` records engine phase timings; \`--json\` compact patch.
+- \`mb snapshot -i\` interactive only; \`-d\` only changes; \`--full\` resets baseline; \`--viewport\` visible screen only; \`--focus TEXT --budget N\` ranks lines under an estimated token budget; \`--profile\` records phase timings; \`-d --json\` returns unchanged, delta or full.
 - \`mb query <root> --field name=sel[@attr] [--limit N]\` extracts structured JSON fields in one browser round trip.
-- \`mb observe [--selector CSS] [--count N] [--jsonl]\` streams deduplicated revisioned DOM changes.
+- \`mb observe [--selector CSS] [--count N] [--timeout MS] [--jsonl]\` counts the initial value and distinct changes. If JSONL reports dropped events, read current state again. MCP collects events into one response.
+- Apply snapshot deltas only to the matching baseRevision. On a gap use \`mb snapshot --full --json\`. Use \`--priority interactive|content\` with focus or budget; the estimate excludes headers and diagnostics.
+- \`mb trace stop trace.json\` after \`mb trace start\` saves a sensitive Chrome trace plus a redacted trace.json.flight.jsonl snapshot summary. For revision guards use the SDK Browser.runBatch; inspect unknown effects before retrying.
 - \`mb watch explain <name> [--json]\` explains watcher scheduling, tier, fallback reason, and backoff/cooldown without triggering a check.
 - \`mb diff snapshot\` compares with the last snapshot; \`mb diff url <a> <b>\` compares two pages.
 - \`mb screenshot out.png [--full] [--on @ref] [--annotate] [--if-changed] [--threshold 0.02]\` (\`--full --annotate\` works too); \`mb pdf out.pdf\`.
@@ -112,7 +115,7 @@ Monitor authenticated dashboards, JSON APIs, visual charts, pages, RSS feeds and
 
 3. Pick the cheapest extraction tier:
    - Tier 1 (HTTP + ETag/304, zero Chrome): \`--extract text|css:<sel>|json:<path>\`
-   - Tier 2 (Dashboard internal JSON API auto-promotion — captures encrypted SPA Bearer/API headers and runs without Chrome even when \`--render\` is set, falling back to Tier 3 on 401/403): \`--extract 'network:**/api/metrics:data.revenue'\`
+   - Tier 2: \`--extract 'network:**/api/metrics:data.revenue'\` requires two independent GET matches against rendered values. Headers are encrypted. Watch revalidates after an hour and falls back to rendering on drift. Auth, profile, header, extraction or render edits reset trust.
    - Tier 3 (Isolated Chrome BrowserContext — auto-blocks images/fonts/media and fulfills \`network:\` stylesheets with empty \`200 text/css\`; pass \`--no-block-resources\` to disable per watcher): \`--render --wait-for css:S|text:T|fn:JS [--no-block-resources] [--script plan.js] [--extract js:EXPR|snapshot|visual:#chart --threshold 0.05]\`
    - Low-RAM VPS / systemd: \`mb watch run --browser-idle 60s --low-memory\` (closes idle Chrome after 60s, takes the scheduler over from the background watch daemon so its settings apply, caps V8 heap & rotates \`watch-logs/*.jsonl\`).
 
@@ -128,6 +131,8 @@ Monitor authenticated dashboards, JSON APIs, visual charts, pages, RSS feeds and
 6. Hooks & management:
    - \`--exec './alert.sh'\` receives \`MB_WATCH_NAME/SOURCE/PREV/NEXT/DIFF/AT\` env vars + JSON on stdin. Child output is discarded.
    - \`--notify <url|os> --notify-format auto|ntfy|slack|discord|telegram|json|os\`.
+   - Diagnose without checking: \`mb watch explain NAME --json\` shows the tier, fallback reason, confirmation, backoff and cooldown.
+   - \`mb watch check all\` claims up to four enabled watches at once. Pausing or editing invalidates pending results. Hooks run after persistence; timed-out commands are terminated. Keep MONAD_WARM_CONTEXTS at 0 unless measurements justify extra memory.
    - Manage: \`mb watch list|check|pause|resume|edit|history|logs|remove|run\`.
 `;
 
@@ -147,6 +152,7 @@ Never put passwords in agent prompts or shell history.
    - \`run\`: \`await authLogin("<name>")\`
    - \`read\`: \`mb read <url> --auth <name>\`
    - \`watch\`: \`mb watch add <url> --auth <name> --auto-reauth ...\`
+     Changing a watch's auth, state file or profile clears its discovered endpoint and cached API headers. Check \`mb watch explain NAME --json\` before assuming direct polling resumed.
    - Inspect metadata safely (no secrets): \`mb auth list\`, \`mb auth show <name>\`, \`mb auth delete <name>\`.
 
 4. Reuse your existing desktop Chrome logins without locking Chrome:
@@ -160,6 +166,7 @@ const FLOWS_SKILL = `# monad-browser — Saved Flows & WebMCP guide
 ## Saved Flows (record once, replay 10x–100x faster)
 1. Start recording: \`mb flow record start\` (or launch with \`mb --capture-flow open <url>\`).
    For non-sensitive buttons outside forms, \`mb flow record start --recover\` stores IDs and labels so UI replay can recover a missing \`click '#id'\` on the same origin. Skip this option for irreversible actions.
+   Only top-document HTTP(S) buttons with unique IDs qualify. Recovery requires a typed pre-dispatch lookup failure and a clear candidate. Never infer that a click failed from a later timeout.
 2. Perform the task normally (\`open\`, \`fill\`, \`click\`, \`wait --idle\`).
 3. Inspect captured JSON API calls: \`mb flow steps\` (the recorder keeps the newest 500 steps and 100 JSON responses per step).
 4. Parameterize and save (no cookies/secrets stored):

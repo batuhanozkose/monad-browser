@@ -69,7 +69,7 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "browser_snapshot",
-    description: "Accessibility snapshot with @N refs. Diff and JSON may reuse verified unchanged trees; full forces capture. Supports interactive, viewport-only and selector/root scoping.",
+    description: "Accessibility snapshot with @N refs. Apply JSON deltas only to matching baseRevision; use full=true for a fresh baseline. Diff and JSON can reuse verified trees. For ranking use browser_command with snapshot --focus TEXT --budget N --priority interactive|content.",
     inputSchema: obj({
       interactive: { type: "boolean", description: "only interactive elements" },
       diff: { type: "boolean" },
@@ -211,7 +211,7 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "browser_command",
-    description: "Any monad-browser CLI command as argv: tabs, back, cookies, network, auth (login/list/show), watch (add/test/list/check/pause/resume/edit/history/remove), flow (record/save/run/list), webmcp (list/invoke), live (start/stop), profiles, doctor, skills, choose-files, diff. flow record start --recover stores button IDs and labels for same-origin click recovery. observe returns collected events in one response.",
+    description: "Pass CLI argv without launch flags. query ROOT --field title=h2 extracts rows. observe --selector CSS --count N --jsonl returns collected events in one response. watch explain NAME --json reads tier and fallback without checking. flow record start --recover stores button IDs and labels for same-origin click recovery. Also supports tabs, cookies, network, auth, webmcp, live, trace, skills and diff. Use the CLI for --profile.",
     inputSchema: obj({ argv: { type: "array", items: { type: "string" } } }, ["argv"]),
     argv: (a) => { assertSafeArgv(a.argv); return a.argv; },
   },

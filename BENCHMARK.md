@@ -1,5 +1,20 @@
 # Benchmark: monad-browser vs the field
 
+### Local checks for #19–#29 (2026-12-12)
+
+Linux x64 orb, real headless Chrome, `3fabeda`, `test/fixtures/many.html`. These are local observations, not release thresholds or cross-tool results.
+
+| Check | Result | Scope |
+|---|---|---|
+| SDK snapshot after one input `aria-label` edit | 5.47 ms partial vs 12.30 ms forced full | Median of 20 pairs after one warmup, about 2.25× faster |
+| CLI `observe --selector h1 --count 2 --timeout 1300 --jsonl` | Node 57 ms, C11 60 ms, Go 68 ms | One first-line sample each, warm daemon, process still running |
+| Slow JSONL consumer | 40 delivered + 60 reported dropped, final revision 101 | Initial event read separately, 100 changes of about 80 KB, reader paused 1.4 s |
+| Watch profile edit, API 999 vs rendered 10 | Before: API 999. After: render 10, zero retained matches | Loopback HTTP, persisted watch, controlled render callback |
+
+For each snapshot pair, capture a baseline, change the first input label, time `snapshot()` then `snapshot({ full: true })` and compare the complete strings. All 21 pairs matched. CDP recorded 21 partial and 42 full reads including baselines and comparison reads. This fixed order measures one supported edit, not general page speed. Text or value changes can require full capture. The CLI samples measure delivery, not native execution speed: both thin clients delegate observation to Node.
+
+Run `npm run build:native:host` and `node bench/chrome-bench.mjs` for the separate CLI and context-pool workloads below. Run `npm test` for the Watch, query, ranking, guarded batch, locator recovery, profile and trace correctness checks. Historical generated tables under `bench/results/` retain their original inputs.
+
 ### Local regression checks for #12–#18 (2026-12-11)
 
 Linux x64, Node 26.13.1, Chrome for Testing 159. Compared to `44892a9` in the same orb. These are engine measurements, not cross-tool CLI numbers.

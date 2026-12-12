@@ -349,6 +349,12 @@ async function scenario(r) {
   S("get styles", "get", ["get", "styles", st.name, "--props", "display,color"], { fn: (x) => assert.ok("display" in JSON.parse(x.out)) });
   S("text page", "text", ["text"], { out: /Sign up/ });
   S("text element", "text", ["text", "h1"], { out: /^Sign up$/ });
+  S("query heading", "query", ["query", "body", "--field", "heading=h1", "--limit", "1"], {
+    fn: (x) => assert.deepEqual(JSON.parse(x.out), [{ heading: "Sign up" }]),
+  });
+  S("observe heading", "observe", ["observe", "--selector", "h1", "--count", "1", "--jsonl"], {
+    fn: (x) => assert.equal(JSON.parse(x.out).value, "Sign up"),
+  });
 
   S("find label", "find", ["find", "label", "Name", "fill", "Labeled"], { out: /^ok filled/ });
   S("find placeholder", "find", ["find", "placeholder", "Your name", "fill", "Place"], { out: /^ok filled/ });
