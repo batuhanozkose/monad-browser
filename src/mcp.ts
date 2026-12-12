@@ -211,7 +211,7 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "browser_command",
-    description: "Any monad-browser CLI command as argv: tabs, back, cookies, network, auth (login/list/show), watch (add/test/list/check/pause/resume/edit/history/remove), flow (record/save/run/list), webmcp (list/invoke), live (start/stop), profiles, doctor, skills, choose-files, diff.",
+    description: "Any monad-browser CLI command as argv: tabs, back, cookies, network, auth (login/list/show), watch (add/test/list/check/pause/resume/edit/history/remove), flow (record/save/run/list), webmcp (list/invoke), live (start/stop), profiles, doctor, skills, choose-files, diff. flow record start --recover stores button IDs and labels for same-origin click recovery. observe returns collected events in one response.",
     inputSchema: obj({ argv: { type: "array", items: { type: "string" } } }, ["argv"]),
     argv: (a) => { assertSafeArgv(a.argv); return a.argv; },
   },

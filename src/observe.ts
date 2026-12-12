@@ -60,13 +60,10 @@ export class ObserveHub<T = string> {
   private enqueue(entry: SubscriberEntry<T>, ev: ObserveEvent<T>): void {
     if (entry.closed) return;
     if (entry.queue.length >= this.maxQueueSize) {
-      // Backpressure coalescing: drop oldest queued item and track drop count on the incoming event.
-      entry.queue.shift();
-      entry.dropped += 1;
+      const removed = entry.queue.shift()!;
+      entry.dropped += 1 + (removed.dropped ?? 0);
     }
-    const mergedDrop = (ev.dropped ?? 0) + entry.dropped;
-    entry.dropped = 0;
-    entry.queue.push(mergedDrop > 0 ? { ...ev, dropped: mergedDrop } : ev);
+    entry.queue.push(ev);
     if (!entry.draining) void this.drain(entry);
   }
 
@@ -75,8 +72,10 @@ export class ObserveHub<T = string> {
     try {
       while (!entry.closed && entry.queue.length > 0) {
         const next = entry.queue.shift()!;
+        const dropped = entry.dropped + (next.dropped ?? 0);
+        entry.dropped = 0;
         try {
-          await entry.listener(next);
+          await entry.listener(dropped ? { ...next, dropped } : next);
         } catch {
           // Isolate listener errors on subsequent async deliveries.
         }

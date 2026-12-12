@@ -147,6 +147,18 @@ test("Browser.snapshot serves supported local aria-label edit via Accessibility.
     const afterRemove = await b.snapshot();
     assert.ok(!afterRemove.includes("Changed"), "removed input must not linger as stale data");
     assert.ok(axCalls.includes("Accessibility.getFullAXTree"), "child removal falls back safely to full capture");
+
+    await b.evaluate(`document.body.innerHTML='<button>Old</button><input aria-label="A" value="one">'`);
+    await b.snapshot();
+    await b.evaluate(`document.querySelector('button').firstChild.data='New'`);
+    const renamed = await b.snapshot();
+    assert.match(renamed, /button "New"/);
+    assert.equal(renamed, await b.snapshot({ full: true }));
+    await b.snapshot();
+    await b.evaluate(`document.querySelector('input').value='two';document.querySelector('input').setAttribute('aria-label','B')`);
+    const changed = await b.snapshot();
+    assert.match(changed, /value="two"/);
+    assert.equal(changed, await b.snapshot({ full: true }));
   } finally {
     await b.close();
   }

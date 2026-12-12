@@ -1872,13 +1872,7 @@ export async function editWatch(name: string, patch: EditWatchPatch): Promise<Wa
     if (!w) throw new Error(`no watcher named ${name}`);
     if (patch.every !== undefined) w.everySeconds = Math.round(parseDuration(patch.every) / 1000);
     if (patch.condition !== undefined) w.condition = parseCondition(patch.condition);
-    if (patch.extract !== undefined) {
-      w.extract = parseExtract(patch.extract, w.kind, patch.threshold);
-      w.discoveredApiUrl = undefined;
-      w.discoveredApiMethod = undefined;
-      w.apiPromotionMatches = 0;
-      w.apiValidatedAt = undefined;
-    }
+    if (patch.extract !== undefined) w.extract = parseExtract(patch.extract, w.kind, patch.threshold);
     else if (patch.threshold !== undefined && w.extract.mode === "visual") w.extract.threshold = patch.threshold;
     if (patch.render !== undefined) w.render = patch.render;
     if (patch.blockResources !== undefined) w.blockResources = patch.blockResources === false ? false : undefined;
@@ -1902,6 +1896,16 @@ export async function editWatch(name: string, patch: EditWatchPatch): Promise<Wa
     if (patch.notify !== undefined) w.notify = patch.notify;
     if (patch.notifyUrl !== undefined) { w.notifyUrl = patch.notifyUrl || undefined; if (w.notifyUrl) w.notify = true; }
     if (patch.notifyFormat !== undefined) w.notifyFormat = patch.notifyFormat;
+    if ((["extract", "auth", "profile", "stateFile", "headers", "script", "render", "waitFor",
+          "blockResources", "authCheck", "autoReauth"] as const).some(key => patch[key] !== undefined)) {
+      rmSync(watchApiAuthPath(name), { force: true });
+      w.discoveredApiUrl = undefined;
+      w.discoveredApiMethod = undefined;
+      w.apiPromotionMatches = 0;
+      w.apiValidatedAt = undefined;
+      w.etag = undefined;
+      w.lastModified = undefined;
+    }
     w.configVersion = (w.configVersion ?? 0) + 1;
     w.attemptToken = undefined;
     w.checkingUntil = undefined;

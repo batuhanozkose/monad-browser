@@ -446,7 +446,9 @@ export function patchCapturedDocNode(doc: CapturedSnapshotDoc, backendDOMNodeId:
   const fresh = partialNodes.find((n) => n.backendDOMNodeId === backendDOMNodeId);
   if (!fresh) return false;
   // If ignored/structural visibility flipped, fall back to full rebuild to stay exact.
-  if (!!existing.ignored !== !!fresh.ignored) return false;
+  if (existing.ignored || fresh.ignored || !["textbox", "button"].includes(String(existing.role?.value)) ||
+      fresh.role?.value !== existing.role?.value ||
+      existing.value?.value !== fresh.value?.value) return false;
   existing.role = fresh.role;
   existing.name = fresh.name;
   existing.value = fresh.value;

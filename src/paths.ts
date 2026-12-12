@@ -28,5 +28,5 @@ export function assertSession(session: string) {
 }
 
 export type RequestTty = { color: boolean; unicode: boolean; width: number };
-export type Request = { argv: string[]; cwd: string; tty?: RequestTty };
+export type Request = { argv: string[]; cwd: string; tty?: RequestTty; stream?: boolean };
 export type Response = { ok: boolean; out?: string; error?: string; ms?: number; rendered?: boolean };

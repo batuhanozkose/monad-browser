@@ -16,7 +16,7 @@ export type Ctx = {
   browser: Browser;
   cwd: string;
   signal?: AbortSignal;
-  streamLine?: (line: string) => void;
+  streamLine?: (line: string) => Promise<void>;
   flow?: FlowRecorder;
   live?: { get(): LiveServerHandle | undefined; set(h: LiveServerHandle | undefined): void };
 };
@@ -53,7 +53,7 @@ const BOOL_FLAGS = new Set([
   "annotate", "if-changed", "raw", "require-md", "outline", "abort", "landscape", "print-background",
   "mobile", "exact", "reduced-motion", "no-reduced-motion", "http-only", "secure", "clear", "new-tab",
   "fix", "help", "all", "save", "load", "render", "watch-only", "viewport-only", "force",
-  "auto-connect", "capture-flow", "no-navigate", "password-stdin", "auto-reauth", "no-hints", "low-memory",
+  "auto-connect", "capture-flow", "no-navigate", "password-stdin", "auto-reauth", "no-hints", "low-memory", "recover",
 ]);
 const SHORT: Record<string, string> = { i: "interactive", f: "full", s: "snapshot", d: "diff", b: "baseline" };
 
@@ -616,6 +616,7 @@ export const COMMANDS: Record<string, Cmd> = {
         timeoutMs: flags.timeout !== undefined ? Number(flags.timeout) : 5000,
         signal: ctx.signal,
         onEvent: ctx.streamLine ? (ev) => ctx.streamLine!(fmt(ev)) : undefined,
+        streamOnly: !!ctx.streamLine,
       });
       if (ctx.streamLine) return "";
       if (flags.jsonl) return events.map((e) => formatObserveJsonl(e)).join("").trimEnd();
@@ -717,11 +718,11 @@ export const COMMANDS: Record<string, Cmd> = {
     },
   },
   flow: {
-    usage: "flow record start|stop|clear | flow steps [--json] | flow save <name> [--param k=v] [--output id] [--from N] [--to N] [--description text] | flow run <name> [--param k=v] [--where k=v] [--fields a,b] [--limit N] [--auth NAME] [--timeout ms] | flow list [--origin host] | flow show <name> | flow delete <name>",
+    usage: "flow record start [--recover]|stop|clear | flow steps [--json] | flow save <name> [--param k=v] [--output id] [--from N] [--to N] [--description text] | flow run <name> [--param k=v] [--where k=v] [--fields a,b] [--limit N] [--auth NAME] [--timeout ms] | flow list [--origin host] | flow show <name> | flow delete <name>",
     async run(ctx, args, flags, multi) {
       need(args, 1, this.usage);
       const sub = args[0];
-      const { deleteFlow, listFlows, loadFlow, runSavedFlow, saveRecordedFlow } = await import("./flow.js");
+      const { deleteFlow, flowButtons, listFlows, loadFlow, runSavedFlow, saveRecordedFlow } = await import("./flow.js");
       const parseParamPairs = (): Record<string, string> => {
         const out: Record<string, string> = {};
         const list = multi?.param?.length ? multi.param : (typeof flags.param === "string" ? [flags.param] : []);
@@ -736,7 +737,7 @@ export const COMMANDS: Record<string, Cmd> = {
       if (sub === "record") {
         if (!ctx.flow) throw new Error("flow recorder not available");
         const act = args[1] ?? "start";
-        if (act === "start") { ctx.flow.start(ctx.browser); return "ok recording flow"; }
+        if (act === "start") { ctx.flow.start(ctx.browser, flags.recover === true); return "ok recording flow"; }
         if (act === "stop") { ctx.flow.stop(ctx.browser); return `ok stopped recording (${ctx.flow.steps.length} step(s))`; }
         if (act === "clear") { ctx.flow.clear(); return "ok cleared recorded flow steps"; }
         throw new Error(`usage: ${this.usage}`);
@@ -772,6 +773,7 @@ export const COMMANDS: Record<string, Cmd> = {
           timeoutMs: num(flags.timeout, 30_000),
           browser: ctx.browser,
           replayCommand: (argv) => dispatch(ctx, argv),
+          collectCandidates: () => flowButtons(ctx.browser),
         });
         return flags.json ? jsonOut(r) : (typeof r.data === "string" ? r.data : JSON.stringify(r.data, null, 2));
       }

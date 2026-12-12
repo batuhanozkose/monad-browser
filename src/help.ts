@@ -304,6 +304,7 @@ const FLAG_DESC: Record<string, string> = {
   "allowed-domains": "comma-separated host containment allowlist",
   "auto-connect": "auto-attach to a running Chrome with remote debugging",
   "capture-flow": "record commands and JSON requests for `mb flow save`",
+  "recover": "record button IDs and labels for same-origin recovery of missing click targets during UI replay",
   "auth": "encrypted auth vault profile name",
   "state": "saved cookies + storage JSON file (or `hidden` on wait)",
   "no-navigate": "stay on current page instead of navigating to login URL",

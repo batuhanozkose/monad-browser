@@ -22,6 +22,8 @@ export type CapturedRequest = {
 };
 
 export type CapturedStep = {
+  fingerprint?: LocatorFingerprint;
+  sourceOrigin?: string;
   seq: number;
   argv: string[];
   url: string;
@@ -108,8 +110,27 @@ function summarizeJsonShape(body: string): { keys?: string[]; isArray?: boolean 
 const MAX_FLOW_STEPS = 500;
 const MAX_STEP_REQUESTS = 100;
 
+// Use the same top-document, non-submit buttons for capture and replay. Never read input values.
+export async function flowButtons(browser: Browser, target?: string): Promise<{ origin: string; candidates: LocatorCandidate[] }> {
+  return browser.evaluate(`(() => {
+    const target = ${JSON.stringify(target ?? "")};
+    const candidates = [];
+    if (window === top && /^https?:$/.test(location.protocol)) {
+      for (const el of document.querySelectorAll('button[id]')) {
+        if (!el.id || el.disabled || el.form || el.hasAttribute('aria-labelledby') || el.hasAttribute('role')) continue;
+        const selector = 'button#' + CSS.escape(el.id);
+        if ((target && !el.matches(target)) || document.querySelectorAll(selector).length !== 1) continue;
+        const label = (el.getAttribute('aria-label') || el.innerText || '').trim();
+        if (label && label.length <= 120) candidates.push({selector, label, role:'button', tag:'button', id:el.id});
+      }
+    }
+    return {origin: location.origin, candidates};
+  })()`);
+}
+
 /** Per-session flow capture buffer attached to a Browser instance; keeps the newest MAX_FLOW_STEPS steps. */
 export class FlowRecorder {
+  recover = false;
   active = false;
   steps: CapturedStep[] = [];
   /** Highest step seq evicted by the MAX_FLOW_STEPS cap (0 = nothing dropped). */
@@ -118,7 +139,8 @@ export class FlowRecorder {
   private reqSeq = 0;
   private currentStep?: CapturedStep;
 
-  start(browser: Browser) {
+  start(browser: Browser, recover = false) {
+    this.recover = recover;
     this.active = true;
     browser.flowCaptureListener = ({ sessionId, request }) => {
       if (!this.active || !this.currentStep) return;
@@ -236,6 +258,7 @@ export function saveRecordedFlow(recorder: FlowRecorder, opts: {
   const paramNames = Object.keys(paramMap);
   const steps = selected.map((s) => ({
     argv: s.argv.map((a) => parameterize(a, paramMap)),
+    ...(s.fingerprint && s.sourceOrigin === origin ? { fingerprint: s.fingerprint } : {}),
   }));
 
   const now = new Date().toISOString();

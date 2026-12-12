@@ -28,10 +28,11 @@ test("ObserveHub: prevents initial-callback leak, bounds unused topics, coalesce
   h.publish("live", "v2");
   h.publish("live", "v3");
   h.publish("live", "v4");
+  h.publish("live", "v5");
+  h.publish("live", "v6");
   release();
   await new Promise((r) => setTimeout(r, 20));
-  assert.ok(seen.some((e) => (e.dropped ?? 0) > 0), "slow consumer dropped intermediate updates under backpressure");
-  assert.equal(seen[seen.length - 1].value, "v4");
+  assert.deepEqual(seen.map(e => [e.value, e.dropped ?? 0]), [["v1", 0], ["v5", 3], ["v6", 0]]);
   const frame = formatObserveJsonl(seen[seen.length - 1]);
   assert.ok(frame.endsWith("\n"));
   sub.unsubscribe();

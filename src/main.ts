@@ -401,7 +401,7 @@ async function main() {
   // Optimistic: a warm daemon costs exactly one round trip; start it only when nobody is listening.
   const timeout = cmd === "run" ? 600_000 : 120_000;
   let res;
-  try { res = await request(session, argv, timeout); }
+  try { res = await request(session, argv, timeout, cmd === "observe"); }
   catch (e) {
     // status/stop are lifecycle questions: a daemon that vanished between connect and write
     // (EPIPE on an idle shutdown) is simply not running.
@@ -412,7 +412,7 @@ async function main() {
     }
     if (!notListening(e)) throw e;
     await startDaemon(session, launch);
-    res = await request(session, argv, timeout);
+    res = await request(session, argv, timeout, cmd === "observe");
   }
   if (res.ok) {
     if (res.out) {

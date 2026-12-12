@@ -359,7 +359,7 @@ width for tests or unusual multiplexers. The ASCII set never changes meaning: `o
 | `open <url> [-s] [-i]` | navigate the current tab (aliases `goto`, `navigate`) |
 | `snapshot [-i] [-d] [--full] [--json] [--focus TEXT] [--budget N] [--profile] [--max-lines N] [--max-text N] [--cache] [--cache-ms N]` | accessibility snapshot with `@N` refs. `--focus`/`--budget` ranks task-relevant lines under a strict token budget; `--profile` collects phase timings. Diff and JSON can reuse a verified unchanged tree on simple documents; `--full` always recaptures. |
 | `query <root> --field name=sel[@attr] [--limit N]` | extract structured JSON records in a single browser round trip (rejects duplicate/special field names) |
-| `observe [--selector CSS] [--count N] [--interval MS] [--timeout MS] [--jsonl]` | emit revisioned, deduplicated DOM change events |
+| `observe [--selector CSS] [--count N] [--timeout MS] [--jsonl]` | Stream revisioned DOM changes. Slow CLI readers can see `dropped` counts in JSONL. MCP returns a single response. |
 | `click <target> [--button right] [--count 2] [--new-tab] [-s]` | click, auto-waiting |
 | `fill <target> <text> [--submit] [-s]` | clear and type; `--submit` presses Enter |
 | `type <text> [--into @ref]` · `keyboard type\|inserttext <text>` | insert text / real keystrokes |
@@ -435,7 +435,7 @@ feeds, and GitHub releases with a 3-tier execution engine:
 
 1. **Tier 1 — Authenticated HTTP + `ETag` / `304 Not Modified`** (zero Chrome, ~30–50 ms).
 2. **Tier 2 — Network API auto-promotion (`--extract network:**/api/stats:data.revenue`)**: captures
-   the dashboard's internal JSON endpoint once via Chrome, then polls it directly over authenticated HTTP.
+   the dashboard's internal JSON endpoint via Chrome. Direct polling requires two matching GET checks. Editing authentication, profile, headers, extraction or rendering settings clears that trust and cached API credentials.
 3. **Tier 3 — Isolated Chrome `BrowserContext` (`--render`, `--wait-for`, `--script`, `visual:`)**:
    runs in a leak-free throwaway context with Shadow DOM + live DOM extraction and **Auth-Expiry Guard**
    (detects 401/403 or login redirects without false alarms; auto-reauthenticates with `--auto-reauth`).
@@ -603,6 +603,9 @@ mb --profile Default open https://app.company.com
 mb --auto-connect tabs
 
 # Record a workflow once, replay over direct HTTP -> in-page fetch -> UI fallback
+# Optional: use `mb flow record start --recover` to save non-sensitive button IDs and labels.
+# UI replay can recover a missing click '#id' on the same origin for a unique matching
+# top-level button outside forms. Leave it off for irreversible actions.
 mb flow record start
 mb open https://app.company.com/search && mb fill '#q' 'cats' && mb click '#go'
 mb flow save search --param q=cats   # the recorder keeps the newest 500 steps

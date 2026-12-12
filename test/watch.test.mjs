@@ -385,6 +385,18 @@ test("per-watcher blockResources: false persists and forwards to renderContext (
     const updated = await editWatch("no-block", { blockResources: true });
     assert.equal(updated.blockResources, undefined);
     assert.equal(publicWatch(updated).blockResources, true);
+    await mutateWatchFile(({ watches }) => Object.assign(watches[0], {
+      discoveredApiUrl: "https://example.com/api", discoveredApiMethod: "GET",
+      apiPromotionMatches: 2, apiValidatedAt: Date.now(), etag: "old", lastModified: "old",
+    }));
+    await editWatch("no-block", { every: "10m" });
+    assert.equal(readWatchFile().file.watches[0].apiPromotionMatches, 2);
+    await editWatch("no-block", { profile: "new" });
+    const reset = readWatchFile().file.watches[0];
+    assert.equal(reset.apiPromotionMatches, 0);
+    for (const key of ["discoveredApiUrl", "discoveredApiMethod", "apiValidatedAt", "etag", "lastModified"]) {
+      assert.equal(reset[key], undefined, key);
+    }
   } finally {
     if (old === undefined) delete process.env.MONAD_HOME;
     else process.env.MONAD_HOME = old;

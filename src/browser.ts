@@ -499,7 +499,7 @@ export class Browser {
       tab.dirtyBackendIds.clear();
       tab.axIndex.reset(tab.docEpoch);
     };
-    const LOCAL_AX_ATTRS = new Set(["aria-label", "aria-valuetext", "aria-description", "title", "placeholder", "value"]);
+    const LOCAL_AX_ATTRS = new Set(["aria-label"]);
     on("DOM.documentUpdated", invalidateFull);
     on("DOM.childNodeInserted", invalidateFull);
     on("DOM.childNodeRemoved", invalidateFull);
@@ -526,15 +526,8 @@ export class Browser {
         invalidateFull();
       }
     });
-    on("DOM.characterDataModified", (p) => {
-      const bid = typeof p?.nodeId === "number" ? tab.domNodeToBackend.get(p.nodeId) : undefined;
-      if (bid !== undefined) {
-        tab.dirtyBackendIds.add(bid);
-        tab.axIndex.markDirty(bid);
-      } else {
-        invalidateFull();
-      }
-    });
+    // Text also names ancestors and controls referenced by aria-labelledby.
+    on("DOM.characterDataModified", invalidateFull);
     on("Page.frameRequestedNavigation", (p) => { if (!tab.mainFrame || p.frameId === tab.mainFrame) { tab.navAt = Date.now(); this.notifyTab(tab); } });
     on("Page.frameStartedLoading", (p) => { if (!tab.mainFrame || p.frameId === tab.mainFrame) { tab.navAt = Date.now(); this.notifyTab(tab); } });
     // Ready = DOM parsed (DOMContentLoaded) plus a quiet window for scripts/XHR; images and fonts are not waited for.
@@ -864,14 +857,15 @@ export class Browser {
     await this.ensureLive(tab);
     if (this.pendingDialog) return `dialog pending: ${this.pendingDialog.type}: ${this.pendingDialog.message} — use mb dialog accept|dismiss`;
     const ttl = opts.cacheMs ?? snapshotCacheMs();
-    const verify = !opts.full && !opts.selector && !opts.rootRef && !opts.viewportOnly && !opts.focus && !opts.budget && (ttl > 0 || opts.diff || opts.json);
+    const verify = !opts.full && !opts.selector && !opts.rootRef && !opts.viewportOnly && !opts.focus && !opts.budget;
     const sig = JSON.stringify([!!opts.interactive, opts.maxText ?? 80, opts.maxLines ?? DEFAULT_MAX_LINES, opts.compact ?? null, opts.maxInline ?? null, opts.maxProse ?? null, !!opts.viewportOnly, opts.selector ?? null, opts.rootRef ?? null]);
     let preVersion: string | undefined;
     if (verify && !this.dialogs.length) {
       const cached = tab.cache;
+      const candidate = ttl > 0 || opts.diff || opts.json ? cached?.version : undefined;
       preVersion = prof
-        ? await prof.measure("docVersion", () => this.docVersion(cached?.version))
-        : await this.docVersion(cached?.version);
+        ? await prof.measure("docVersion", () => this.docVersion(candidate))
+        : await this.docVersion(candidate);
       if (preVersion !== undefined && cached?.sig === sig && cached === tab.cache && tab.last && !this.dialogs.length && preVersion === cached.version
           && (opts.diff || opts.json || Date.now() - cached.at < ttl)) {
         const revision = tab.last.rev = ++tab.rev;
@@ -881,6 +875,7 @@ export class Browser {
         return cached.text;
       }
     }
+    const previousVersion = tab.cache?.version;
     tab.cache = undefined;
 
     let roots: Set<number> | undefined;
@@ -903,6 +898,7 @@ export class Browser {
 
     const captureOrPatch = async (): Promise<{ text: string; refCount: number; lines: number }> => {
       const canTryIncremental =
+        !!preVersion && !!previousVersion && preVersion.split(":")[0] === previousVersion.split(":")[0] &&
         !opts.full &&
         !opts.selector &&
         !opts.rootRef &&
@@ -962,7 +958,7 @@ export class Browser {
         tab.lastDoc = full.doc;
         tab.dirtyFullRebuild = false;
         tab.dirtyBackendIds.clear();
-        await this.syncDomNodeMap(tab);
+        if (preVersion) await this.syncDomNodeMap(tab);
       }
       return full;
     };
@@ -1160,7 +1156,8 @@ export class Browser {
     count?: number;
     intervalMs?: number;
     timeoutMs?: number;
-    onEvent?: (ev: ObserveEvent<string>) => void;
+    onEvent?: (ev: ObserveEvent<string>) => void | Promise<void>;
+    streamOnly?: boolean;
     signal?: AbortSignal;
   } = {}): Promise<ObserveEvent<string>[]> {
     const tab = this.tab();
@@ -1190,10 +1187,12 @@ export class Browser {
         resolve(collected);
       };
 
-      const sub = this.observeHub.subscribe(topic, (ev) => {
-        collected.push(ev);
-        try { opts.onEvent?.(ev); } catch { /* isolate callback errors */ }
-        if (collected.length >= targetCount) finish();
+      let delivered = 0;
+      const sub = this.observeHub.subscribe(topic, async (ev) => {
+        if (!opts.streamOnly) collected.push(ev);
+        try { await opts.onEvent?.(ev); } finally {
+          if (++delivered >= targetCount) finish();
+        }
       });
 
       unsubBinding = this.cdp.on("Runtime.bindingCalled", (p: any, sid?: string) => {
@@ -1248,7 +1247,10 @@ export class Browser {
             || document.querySelector('iframe,frame,object,embed,video,audio,svg') || document.getAnimations().length
             || navigator.modelContext || window.modelContext) return null;
         if (!window.__monadObs) {
-          const o = { n: 0, id: Math.random().toString(36).slice(2), mo: new MutationObserver(() => { o.n++; }) };
+          const o = { n: 0, labels: 0, id: Math.random().toString(36).slice(2), mo: new MutationObserver(records => {
+            if (records.every(r => r.attributeName === 'aria-label') && !document.querySelector('[aria-labelledby],[aria-describedby]')) o.labels++;
+            else o.n++;
+          }) };
           o.mo.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
           const bump = () => { o.n++; };
           for (const ev of ["input", "change", "focus", "blur", "scroll", "resize", "visibilitychange"]) {
@@ -1258,11 +1260,13 @@ export class Browser {
         }
         const controls = Array.from(document.querySelectorAll('input,textarea,select,option'), e =>
           [e.value, e.checked, e.indeterminate, e.selected, e.selectedIndex, e.validationMessage]);
-        return JSON.stringify([location.href, document.title, window.__monadObs.id, window.__monadObs.n,
-          document.visibilityState, scrollX, scrollY, innerWidth, innerHeight, devicePixelRatio, controls]);
+        return { labels: window.__monadObs.labels, state: JSON.stringify([
+          location.href, document.title, window.__monadObs.id, window.__monadObs.n,
+          document.visibilityState, scrollX, scrollY, innerWidth, innerHeight, devicePixelRatio, controls]) };
       `);
-      if (typeof v !== "string") return undefined;
-      const version = `${epoch}|${createHash("sha256").update(v).digest("hex")}`;
+      if (typeof v?.state !== "string") return undefined;
+      // Silent control changes must invalidate partial reads, even alongside a label edit.
+      const version = `${epoch}|${createHash("sha256").update(v.state).digest("hex")}:${v.labels}`;
       // Check for shadow roots on every possible hit, not on misses. Removing a host
       // changes the document mutation counter, so a detached tree cannot be reused.
       if (candidate !== version) return version;
@@ -1705,6 +1709,7 @@ export class Browser {
         if (reason === "not visible" || reason === "detached") scrolled = false;
       } catch (e: any) {
         if (e instanceof ActionError && (e.code === "ambiguous" || e.code === "domain_blocked")) throw e;
+        if (e instanceof ActionError && e.stage === "pre_dispatch" && Date.now() > end) throw e;
         reason = e?.message ?? String(e);
         if (/unknown ref|previous document/.test(reason)) throw e;
         if (/is gone from the page/.test(reason) && Date.now() > Math.min(end, goneSince ??= Date.now() + 2000)) throw e;

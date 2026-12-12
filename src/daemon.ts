@@ -2,12 +2,13 @@
 // (unix socket on Linux/macOS, named pipe on Windows). Supports optional TTY UI rendering in-daemon
 // so ultra-fast native thin clients (~1.5 ms) keep full semantic color & formatting.
 import { createServer, connect, type Server, type Socket } from "node:net";
+import { once } from "node:events";
 import { closeSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loginWithVault } from "./auth.js";
 import { Browser, type BrowserOptions } from "./browser.js";
 import { dispatch } from "./commands.js";
-import { FlowRecorder } from "./flow.js";
+import { FlowRecorder, flowButtons } from "./flow.js";
 import type { LiveServerHandle } from "./live.js";
 import { hasEnabledWatches, parseIdleMs, startWatchScheduler } from "./watch.js";
 import { assertSession, stateDir, socketPath, type Request, type Response } from "./paths.js";
@@ -180,7 +181,7 @@ export async function runDaemon(session: string, opts: BrowserOptions & { idleMi
       const ac = new AbortController();
       socket.on("close", () => ac.abort());
       // Streaming observe requests run out-of-band so they never block concurrent commands on the same session.
-      if ((req as any).stream && req.argv[0] === "observe") {
+      if (req.stream && req.argv[0] === "observe") {
         void (async () => {
           const t0 = Date.now();
           let res: Response;
@@ -189,7 +190,11 @@ export async function runDaemon(session: string, opts: BrowserOptions & { idleMi
             await startBrowser();
             const out = await dispatch({
               browser, cwd: req.cwd, signal: ac.signal, flow: flowRecorder,
-              streamLine: (evLine) => { if (!socket.destroyed && socket.writable) socket.write(JSON.stringify({ event: evLine }) + "\n"); },
+              streamLine: async (event) => {
+                if (socket.writable && !socket.write(JSON.stringify({ event }) + "\n")) {
+                  await once(socket, "drain", { signal: ac.signal });
+                }
+              },
               live: { get: () => liveHandle, set: (h) => { liveHandle = h; } },
             }, req.argv);
             res = { ok: true, out };
@@ -222,22 +227,20 @@ export async function runDaemon(session: string, opts: BrowserOptions & { idleMi
             const isFlowCmd = req.argv[0] === "flow" || req.argv[0] === "live" || req.argv[0] === "status";
             const recStep = flowRecorder.active && !isFlowCmd ? flowRecorder.beginStep(req.argv, browser.fastInfo().url) : undefined;
             try {
-              const isStream = !!(req as any).stream;
-              const onSocketClose = () => ac.abort();
-              if (isStream) socket.once("close", onSocketClose);
-              try {
-                const out = await dispatch({
-                  browser, cwd: req.cwd, signal: ac.signal, flow: flowRecorder,
-                  streamLine: isStream
-                    ? (line) => { if (!socket.destroyed && socket.writable) socket.write(JSON.stringify({ event: line }) + "\n"); }
-                    : undefined,
-                  live: { get: () => liveHandle, set: (h) => { liveHandle = h; } },
-                }, req.argv);
-                if (recStep) flowRecorder.endStep(recStep, true, browser.fastInfo().url);
-                res = { ok: true, out };
-              } finally {
-                if (isStream) socket.off("close", onSocketClose);
+              if (recStep && flowRecorder.recover && req.argv[0] === "click" && /^#[a-zA-Z_][\w-]*$/.test(req.argv[1])) {
+                const page = await flowButtons(browser, req.argv[1]);
+                if (page.candidates.length === 1) {
+                  const { role, label, tag, id } = page.candidates[0];
+                  recStep.fingerprint = { role, label, tag, id };
+                  recStep.sourceOrigin = page.origin;
+                }
               }
+              const out = await dispatch({
+                browser, cwd: req.cwd, signal: ac.signal, flow: flowRecorder,
+                live: { get: () => liveHandle, set: (h) => { liveHandle = h; } },
+              }, req.argv);
+              if (recStep) flowRecorder.endStep(recStep, true, browser.fastInfo().url);
+              res = { ok: true, out };
             } catch (err: any) {
               if (recStep) flowRecorder.endStep(recStep, false, browser.fastInfo().url);
               throw err;

@@ -1,5 +1,6 @@
 // Client side of the daemon protocol, shared by the CLI and the MCP server.
 import { connect } from "node:net";
+import { once } from "node:events";
 import { spawn } from "node:child_process";
 import { openSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -8,56 +9,34 @@ import { socketPath, stateDir, type Response } from "./paths.js";
 
 const cliPath = () => fileURLToPath(new URL("./cli.js", import.meta.url));
 
-export function request(session: string, argv: string[], timeoutMs = 120_000): Promise<Response> {
-  return new Promise((resolve, reject) => {
-    const sock = connect(socketPath(session));
-    const stream = argv[0] === "observe";
+export async function request(session: string, argv: string[], timeoutMs = 120_000, stream = false): Promise<Response> {
+  const sock = connect(socketPath(session)).setEncoding("utf8");
+  const ac = new AbortController();
+  const timer = setTimeout(() => {
+    ac.abort();
+    sock.destroy(new Error(`timeout after ${timeoutMs}ms`));
+  }, timeoutMs);
+  try {
+    sock.write(JSON.stringify({ argv, cwd: process.cwd(), ...(stream ? { stream } : {}) }) + "\n");
     let buf = "";
-    let terminal: Response | undefined;
-    let settled = false;
-    const done = (err?: Error, res?: Response) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (err) reject(err);
-      else resolve(res!);
-    };
-    const timer = setTimeout(() => { sock.destroy(); done(new Error(`timeout after ${timeoutMs}ms`)); }, timeoutMs);
-    sock.on("connect", () => sock.write(JSON.stringify({ argv, cwd: process.cwd(), ...(stream ? { stream: true } : {}) }) + "\n"));
-    sock.on("data", (d) => {
-      buf += d.toString("utf8");
-      if (!stream) return;
+    for await (const chunk of sock) {
+      buf += chunk;
+      if (!stream) continue;
       let nl: number;
       while ((nl = buf.indexOf("\n")) !== -1) {
-        const line = buf.slice(0, nl);
+        const msg = JSON.parse(buf.slice(0, nl));
         buf = buf.slice(nl + 1);
-        if (!line.trim()) continue;
-        try {
-          const msg = JSON.parse(line);
-          if (typeof msg.event === "string") {
-            process.stdout.write(msg.event + "\n");
-          } else if (typeof msg.ok === "boolean") {
-            terminal = msg;
-          }
-        } catch { /* wait for full frame */ }
+        if (typeof msg.ok === "boolean") return msg;
+        if (typeof msg.event !== "string") throw new Error("bad daemon stream response");
+        if (!process.stdout.write(msg.event + "\n")) await once(process.stdout, "drain", { signal: ac.signal });
       }
-    });
-    sock.on("end", () => {
-      if (stream) {
-        if (buf.trim()) {
-          try {
-            const msg = JSON.parse(buf);
-            if (typeof msg.event === "string") process.stdout.write(msg.event + "\n");
-            else if (typeof msg.ok === "boolean") terminal = msg;
-          } catch { /* ignore */ }
-        }
-        if (terminal) return done(undefined, terminal);
-        return done(new Error("bad daemon stream response"));
-      }
-      try { done(undefined, JSON.parse(buf)); } catch { done(new Error("bad daemon response")); }
-    });
-    sock.on("error", (e) => done(e));
-  });
+    }
+    if (stream) throw new Error("missing daemon stream response");
+    try { return JSON.parse(buf); } catch { throw new Error("bad daemon response"); }
+  } finally {
+    clearTimeout(timer);
+    sock.destroy();
+  }
 }
 
 export async function startDaemon(session: string, launchArgv: string[]) {

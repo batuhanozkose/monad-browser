@@ -35,7 +35,7 @@ var valueLaunch = map[string]bool{
 var nodeOnly = map[string]bool{
 	"": true, "help": true, "--help": true, "-h": true, "version": true, "--version": true,
 	"mcp": true, "install-skill": true, "sessions": true, "start": true,
-	"watch": true, "doctor": true, "skills": true, "profiles": true, "install": true,
+	"watch": true, "doctor": true, "skills": true, "profiles": true, "install": true, "observe": true,
 }
 
 type ttyInfo struct {

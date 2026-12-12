@@ -514,6 +514,18 @@ test("Saved Flows (record -> save -> tiered HTTP replay with --where/--fields/--
   assert.match(mb("flow", "list"), /item-search/);
   assert.match(mb("flow", "delete", "item-search"), /ok deleted/);
 
+  mb("flow", "record", "clear");
+  mb("eval", `document.body.innerHTML='<button id="old">Export CSV</button>';window.calls=0;document.querySelector('button').onclick=()=>++window.calls;true`);
+  mb("flow", "record", "start", "--recover");
+  mb("click", "#old");
+  mb("flow", "record", "stop");
+  const recorded = JSON.parse(mb("flow", "save", "rename", "--json"));
+  assert.equal(recorded.steps[0].fingerprint.label, "Export CSV");
+  mb("eval", `document.querySelector('button').id='new'`);
+  mb("flow", "run", "rename");
+  assert.equal(mb("eval", "window.calls"), "2");
+  mb("flow", "delete", "rename");
+
   // 3. Live View HTTP + WebSocket security check
   const liveStart = mb("live", "start", "--port", "0");
   const m = /http:\/\/127\.0\.0\.1:(\d+)/.exec(liveStart);

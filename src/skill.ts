@@ -159,6 +159,7 @@ const FLOWS_SKILL = `# monad-browser — Saved Flows & WebMCP guide
 
 ## Saved Flows (record once, replay 10x–100x faster)
 1. Start recording: \`mb flow record start\` (or launch with \`mb --capture-flow open <url>\`).
+   For non-sensitive buttons outside forms, \`mb flow record start --recover\` stores IDs and labels so UI replay can recover a missing \`click '#id'\` on the same origin. Skip this option for irreversible actions.
 2. Perform the task normally (\`open\`, \`fill\`, \`click\`, \`wait --idle\`).
 3. Inspect captured JSON API calls: \`mb flow steps\` (the recorder keeps the newest 500 steps and 100 JSON responses per step).
 4. Parameterize and save (no cookies/secrets stored):
