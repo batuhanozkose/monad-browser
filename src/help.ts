@@ -88,6 +88,7 @@ const GROUPS: Group[] = [
       ["watch explain", "explain watcher tier/backoff/cooldown without checking"],
       ["watch history", "extracted value timeline (trend)"],
       ["watch run", "foreground loop for CI/systemd"],
+      ["watch install-service", "install hardened non-root systemd service"],
     ],
   },
   {
@@ -187,6 +188,7 @@ const EXAMPLES: Record<string, string[]> = {
   "watch remove": ["mb watch remove status"],
   "watch logs": ["mb watch logs", "mb watch logs status"],
   "watch run": ["mb watch run"],
+  "watch install-service": ["sudo mb watch install-service", "mb watch install-service --print"],
   profiler: ["mb profiler start", "mb profiler stop profile.json"],
   trace: ["mb trace start", "mb trace stop trace.json"],
   keyboard: ["mb keyboard type 'hello'", "mb keyboard inserttext 'hello'"],

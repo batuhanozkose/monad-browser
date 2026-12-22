@@ -223,6 +223,9 @@ async function tryRunLocalMcp(argv: string[], session: string, launch: string[])
   try {
     if (cmd === "watch") {
       if (argv[1] === "run") return { ok: false, error: "watch run is a foreground loop; use watch add/check/list/logs/history in MCP" };
+      if (argv[1] === "install-service" && !argv.includes("--print")) {
+        return { ok: false, error: "watch install-service modifies system users and systemd units; run `sudo mb watch install-service` in your terminal (or pass --print to preview)" };
+      }
       const { runWatchCommand } = await import("./watch-cli.js");
       const r = await runWatchCommand(argv.slice(1), { cwd: process.cwd() });
       if (r.startDaemon) {

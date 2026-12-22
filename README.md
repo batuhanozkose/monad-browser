@@ -483,6 +483,7 @@ mb watch logs            # fired/error/auth-expired/baseline events
 mb watch explain <name>  # explain tier/fallback/backoff/cooldown without running a check
 mb watch remove revenue
 mb watch run --browser-idle 60s --low-memory  # foreground loop for VPS/CI/systemd (idle Chrome sleeps)
+sudo mb watch install-service                 # install hardened non-root systemd service (user: monad)
 ```
 
 A name is derived from the source and extraction when `--name` is omitted. Adding a watcher stores
@@ -566,6 +567,92 @@ Both hooks are off by default and run **only after a condition fires**:
   header is `watch: <name>`. This works with ntfy and similar services.
 
 `--render`, network discovery and revalidation, scripts and visual checks use isolated Chrome contexts. Watch periodically revalidates promoted endpoints after an hour. Use `mb watch explain NAME --json` to read `lastTier`, `lastFallbackReason`, confirmation progress, cooldown or backoff without running a check. A mismatch restores rendering instead of firing on the unverified API value.
+
+### Running as a hardened systemd service (Linux)
+
+Do **not** run `mb watch run` as `root` (`HOME=/root`). All `monad-browser` state lives under `~/.monad-browser` (`.vault-key`, `browsers/`, `vault/`, `watch-cache/`, `watch-logs/`, `watches.json`), so it isolates cleanly under a dedicated unprivileged system user. Starting `mb watch run` as `root` emits a startup warning on `stderr`.
+
+Install the isolated `monad` user and hardened `systemd` unit in one command:
+
+```bash
+# Preview the generated systemd unit without changing the system
+mb watch install-service --print
+
+# Create system user `monad` (/var/lib/monad-browser, mode 0700), install unit, and enable + start
+sudo mb watch install-service
+```
+
+An equivalent standalone shell script is also included at [`scripts/install-watch-systemd.sh`](scripts/install-watch-systemd.sh). Both default to `monad:monad` with `/var/lib/monad-browser` (`chmod 700`), refuse `--user root` / `/root`, and write the following hardened unit to `/etc/systemd/system/monad-browser-watch.service`:
+
+```ini
+[Unit]
+Description=Monad Browser Watch Scheduler
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=monad
+Group=monad
+WorkingDirectory=/var/lib/monad-browser
+Environment="HOME=/var/lib/monad-browser"
+ExecStart=/usr/local/bin/mb watch run --browser-idle 60s --low-memory
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/monad-browser
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+```
+
+To manage watchers owned by the `monad` service user, run `mb` as `monad` with its isolated `HOME`:
+
+```bash
+sudo -u monad HOME=/var/lib/monad-browser mb watch list
+sudo -u monad HOME=/var/lib/monad-browser mb watch logs
+```
+
+#### Migrating an existing `root` installation
+
+If you previously ran `mb watch run` as `root`, you can migrate `/root/.monad-browser` to `/var/lib/monad-browser/.monad-browser` without losing your encrypted Auth Vault (`.vault-key` + `vault/`), downloaded browsers, or watcher configs:
+
+```bash
+# 1. Stop any existing root watch service / daemon first
+sudo systemctl stop monad-browser-watch.service 2>/dev/null || true
+sudo mb stop --all 2>/dev/null || true
+
+# 2. Install the isolated `monad` user and hardened unit (without starting yet)
+sudo mb watch install-service --no-enable
+
+# 3. Copy state preserving permissions and lock down ownership to `monad:monad`
+sudo cp -a /root/.monad-browser /var/lib/monad-browser/.monad-browser
+sudo rm -f /var/lib/monad-browser/.monad-browser/*.sock /var/lib/monad-browser/.monad-browser/*.pid /var/lib/monad-browser/.monad-browser/*.lock
+sudo chown -R monad:monad /var/lib/monad-browser
+sudo chmod 700 /var/lib/monad-browser /var/lib/monad-browser/.monad-browser
+sudo chmod 600 /var/lib/monad-browser/.monad-browser/.vault-key 2>/dev/null || true
+
+# 4. Verify watchers and auth vault metadata as `monad`
+sudo -u monad HOME=/var/lib/monad-browser mb watch list
+sudo -u monad HOME=/var/lib/monad-browser mb auth list
+
+# 5. Enable and start the hardened service, then inspect logs
+sudo systemctl enable --now monad-browser-watch.service
+sudo journalctl -u monad-browser-watch.service -n 50 --no-pager
+
+# 6. Once verified, optionally remove the old root state directory
+# sudo rm -rf /root/.monad-browser
+```
 
 ## MCP server
 

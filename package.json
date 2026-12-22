@@ -43,6 +43,7 @@
     "bin",
     "scripts/postinstall.mjs",
     "scripts/native-name.mjs",
+    "scripts/install-watch-systemd.sh",
     "README.md",
     "LICENSE",
     "NOTICE"

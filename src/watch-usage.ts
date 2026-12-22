@@ -1,5 +1,5 @@
 // Help text shared by the command table and the local watch command handler.
-export const WATCH_USAGE = "watch add <url|owner/repo> … | watch test <url> … | watch list | watch check [name|all] | watch explain <name> | watch pause|resume|edit|remove <name> | watch logs|history [name] | watch run";
+export const WATCH_USAGE = "watch add <url|owner/repo> … | watch test <url> … | watch list | watch check [name|all] | watch explain <name> | watch pause|resume|edit|remove <name> | watch logs|history [name] | watch run | watch install-service";
 
 export const WATCH_HELP = `usage: mb watch <command> [options]
 
@@ -42,8 +42,11 @@ commands:
   history <name>         recent extracted value timeline (trend)
   run [--json] [--browser-idle 60s] [--low-memory]
                          foreground loop for CI/systemd; idle Chrome sleeps after 60s (Ctrl-C to stop)
-                         takes the scheduler over from a background daemon; --browser-idle takes
-                         30s/5m/1h, a bare number of seconds, 0 or off
+                         takes the scheduler over from a background daemon; emits a startup warning when
+                         run as root; --browser-idle takes 30s/5m/1h, a bare number of seconds, 0 or off
+  install-service [--print] [--user monad] [--home /var/lib/monad-browser] [--service monad-browser-watch]
+                         install a hardened Linux systemd unit isolated under a non-root system user
+                         (default: monad, mode 0700 home); refuses root; --print previews the unit
 
 conditions:
   RSS/release text filters match new entries by ID, then link or title.

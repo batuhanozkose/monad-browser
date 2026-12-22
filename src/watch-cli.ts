@@ -13,6 +13,7 @@ import {
   parseIdleMs, pauseWatch, publicEvent, publicOutcome, publicWatch, readLogs, readWatchFile, readWatchHistory,
   removeWatch, resumeWatch, runWatchForeground, testWatch, type AuthCheck, type CheckOutcome, type Watch,
 } from "./watch.js";
+import { formatInstallServiceResult, installWatchService } from "./watch-service.js";
 
 export type WatchCommandResult = { out?: string; startDaemon?: boolean; exitCode?: number };
 type Opts = { cwd: string; ui?: Ui };
@@ -41,6 +42,7 @@ const WATCH_KNOWN_FLAGS = new Set([
   "auth", "state", "profile", "header", "headers", "auth-check", "expect-url", "login-url",
   "auto-reauth", "confirm", "cooldown", "threshold", "exec", "notify", "notify-url",
   "notify-format", "json", "limit", "help", "browser-idle", "low-memory",
+  "user", "group", "home", "service", "bin", "output", "print", "no-enable", "no-low-memory",
 ]);
 
 function parseBlockResources(flags: Record<string, string | boolean>): boolean | undefined {
@@ -400,6 +402,27 @@ export async function runWatchCommand(argv: string[], opts: Opts): Promise<Watch
     } finally {
       await renderer.close();
     }
+  }
+
+  if (sub === "install-service") {
+    if (args.length) {
+      throw new Error(
+        "usage: mb watch install-service [--print] [--user monad] [--group monad] [--home /var/lib/monad-browser] [--service monad-browser-watch] [--bin /usr/local/bin/mb] [--browser-idle 60s] [--no-low-memory] [--no-enable] [--output FILE] [--json]",
+      );
+    }
+    const res = installWatchService({
+      user: str(flags, "user"),
+      group: str(flags, "group"),
+      homeDir: str(flags, "home"),
+      serviceName: str(flags, "service"),
+      binPath: str(flags, "bin"),
+      browserIdle: str(flags, "browser-idle"),
+      lowMemory: flags["no-low-memory"] ? false : true,
+      outputPath: str(flags, "output"),
+      print: !!flags.print,
+      enable: !flags["no-enable"],
+    });
+    return { out: json ? JSON.stringify(res, null, 2) : formatInstallServiceResult(res) };
   }
 
   throw new Error(WATCH_HELP);
