@@ -2186,7 +2186,15 @@ export type ForegroundOptions = {
   format?: (o: CheckOutcome) => string;
   formatError?: (o: CheckOutcome) => string;
   formatStatus?: (s: string) => string;
+  isRoot?: () => boolean;
 };
+
+export const ROOT_WATCH_WARNING =
+  "warning: running `mb watch run` as root is discouraged; use a dedicated non-root user (e.g. `monad` via `sudo mb watch install-service`)";
+
+export function isRunningAsRoot(): boolean {
+  return process.getuid?.() === 0;
+}
 
 /** Foreground loop for CI/systemd. Prints only fired events (JSONL with --json). */
 export async function runWatchForeground(opts: ForegroundOptions = {}): Promise<number> {
@@ -2226,6 +2234,7 @@ export async function runWatchForeground(opts: ForegroundOptions = {}): Promise<
     }
   };
   try {
+    if (opts.isRoot ? opts.isRoot() : isRunningAsRoot()) say(ROOT_WATCH_WARNING);
     const { file, warning } = readWatchFile();
     if (warning) say(`warning: ${warning}`);
     const active = file.watches.filter((w) => w.enabled).length;

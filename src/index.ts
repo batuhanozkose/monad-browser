@@ -16,9 +16,14 @@ export {
 export { discoverChromeProfiles, snapshotChromeProfile, resolveProfileOption, discoverAutoConnectCdp, type DiscoveredProfile } from "./profiles.js";
 export {
   addWatch, testWatch, checkWatch, checkWatches, pauseWatch, resumeWatch, editWatch, removeWatch,
-  readLogs, readWatchHistory, startWatchScheduler, runWatchForeground,
+  readLogs, readWatchHistory, startWatchScheduler, runWatchForeground, ROOT_WATCH_WARNING, isRunningAsRoot,
   type Watch, type CheckOutcome, type AddWatchOptions,
 } from "./watch.js";
+export {
+  renderSystemdUnit, installWatchService, validateServiceOptions,
+  DEFAULT_SERVICE_USER, DEFAULT_SERVICE_HOME, DEFAULT_SERVICE_NAME, DEFAULT_SERVICE_BIN,
+  type WatchServiceOptions, type WatchServiceResult,
+} from "./watch-service.js";
 export { FlowRecorder, saveRecordedFlow, loadFlow, listFlows, deleteFlow, runSavedFlow, type SavedFlow } from "./flow.js";
 export { discoverWebMcp, invokeWebMcp, formatWebMcpList, type WebMcpTool } from "./webmcp.js";
 export { startLiveView, type LiveServerHandle } from "./live.js";
