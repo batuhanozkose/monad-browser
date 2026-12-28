@@ -672,6 +672,26 @@ async function scenario(r) {
   S("live status", "live", ["live", "status"], { out: /live stopped/ });
   S("choose-files help", "choose-files", ["choose-files", "--help"], { out: /usage: mb choose-files/ });
 
+  // -- v0.3.5 commands (map, crawl, audit, mock, chaos, assert) ----------------------------
+  S("map site", "map", ["map", `${baseUrl}/md`, "--max-urls", "10", "--json"], {
+    fn: (x) => r.check(Array.isArray(JSON.parse(x.out).urls), `bad map output:\n${x.out}`),
+  });
+  S("crawl site", "crawl", ["crawl", `${baseUrl}/md`, "--max-pages", "2", "--render-mode", "never", "--json"], {
+    fn: (x) => r.check(JSON.parse(x.out).succeeded >= 1, `bad crawl output:\n${x.out}`),
+  });
+  S("audit active tab", "audit", ["audit", "--only", "seo", "--json"], {
+    fn: (x) => r.check(typeof JSON.parse(x.out).score === "number", `bad audit output:\n${x.out}`),
+  });
+  S("mock add", "mock", ["mock", "add", "**/matrix-mock", "--status", "200", "--body", '{"ok":true}'], { out: /ok mock/ });
+  S("chaos add", "chaos", ["chaos", "**/matrix-chaos", "--fail-rate", "1", "--status", "503", "--seed", "7"], { out: /ok chaos/ });
+  S("mock list", "mock", ["mock", "list", "--json"], {
+    fn: (x) => r.check(JSON.parse(x.out).rules.length >= 2, `bad mock list:\n${x.out}`),
+  });
+  S("mock clear", "mock", ["mock", "clear"], { out: /ok cleared mocks/ });
+  S("assert inline", "assert", ["assert", `${baseUrl}/echo`, "--status", "200", "--title-contains", "Echo", "--json"], {
+    fn: (x) => r.check(JSON.parse(x.out).passed === true, `bad assert output:\n${x.out}`),
+  });
+
   // -- cleanup ------------------------------------------------------------------------------
   S("stop --all", "stop", ["stop", "--all"]);
 }

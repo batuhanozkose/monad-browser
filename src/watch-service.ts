@@ -2,7 +2,7 @@
 // Isolates the watch daemon under a dedicated non-root system user (`monad` by default).
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, posix, resolve } from "node:path";
 
 export const DEFAULT_SERVICE_USER = "monad";
 export const DEFAULT_SERVICE_HOME = "/var/lib/monad-browser";
@@ -201,7 +201,7 @@ export function installWatchService(
   const unit = renderSystemdUnit({ ...opts, binPath });
   const unitPath = opts.outputPath
     ? resolve(opts.outputPath)
-    : join(SYSTEMD_UNIT_DIR, `${cfg.serviceName}.service`);
+    : posix.join(SYSTEMD_UNIT_DIR, `${cfg.serviceName}.service`);
   const legacyRootStateDetected = platform === "linux" && exists(LEGACY_ROOT_STATE_DIR);
 
   if (opts.print) {
@@ -268,7 +268,7 @@ export function installWatchService(
   runOrThrow(exec, "chown", [`${cfg.user}:${cfg.group}`, cfg.homeDir]);
   chmod(cfg.homeDir, 0o700);
 
-  mkdir(dirname(unitPath), 0o755);
+  mkdir(opts.outputPath ? dirname(unitPath) : posix.dirname(unitPath), 0o755);
   writeFile(unitPath, unit, 0o644);
 
   runOrThrow(exec, "systemctl", ["daemon-reload"]);
@@ -342,7 +342,7 @@ export function uninstallWatchService(
     throw new Error("removing the systemd service requires root privileges; run with `sudo mb watch uninstall-service`");
   }
 
-  const unitPath = join(SYSTEMD_UNIT_DIR, `${cfg.serviceName}.service`);
+  const unitPath = posix.join(SYSTEMD_UNIT_DIR, `${cfg.serviceName}.service`);
   const disable = exec("systemctl", ["disable", "--now", `${cfg.serviceName}.service`]);
   const stopped = !disable.error && disable.status === 0;
 
