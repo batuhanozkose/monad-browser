@@ -14,7 +14,12 @@ import { buildQueryExpression, parseFieldSpec, type QueryFieldSpec, type QueryOp
 import { rankSnapshotLines } from "./snapshot-rank.js";
 import { runGuardedBatch, type GuardedStep, type GuardedBatchResult } from "./batch-run.js";
 import { PhaseProfiler, type ProfileSummary } from "./profiler.js";
-import { FlightRecorder, type FlightEvent } from "./flight-recorder.js";
+import { FlightRecorder, redactFlightUrl, type FlightEvent } from "./flight-recorder.js";
+import {
+  createSeededRng, evaluateMockRule, loadMockFixture, matchReplayExchange, normalizeExchangeKey,
+  ruleMatchesRequest, sanitizeRecordedHeaders, saveMockFixture,
+  type MockReplayState, type MockRule, type MockRuleInput, type RecordedExchange,
+} from "./mock.js";
 import { modifierBit, modifierKeyName, resolveKey } from "./keys.js";
 import { VERSION } from "./version.js";
 
@@ -99,7 +104,10 @@ type Tab = {
   lastShotDataUrl?: string;
   requests: Map<string, NetRequest>;
   routes: Route[];
-  fetchEnabled: boolean; // Fetch domain is enabled only while block types, routes, or domain allowlist exist
+  mocks: { rule: MockRule; rng: () => number }[];
+  replay?: MockReplayState & { pattern: string };
+  recording?: { pattern: string; outPath: string; exchanges: RecordedExchange[]; inflight: Set<Promise<void>> };
+  fetchEnabled: boolean; // Fetch domain is enabled only while block types, routes, mocks, replay, or domain allowlist exist
   cache?: { at: number; version: string; sig: string; text: string };
   axIndex: SnapshotIndex;
   lastDoc?: CapturedSnapshotDoc;
@@ -389,13 +397,15 @@ export class Browser {
     for (const tab of this.tabs.values()) void this.refreshFetch(tab);
   }
 
-  /** Fetch domain only when needed: resource blocking, network routes, or domain containment. */
+  /** Fetch domain only when needed: resource blocking, network routes, mocks, replay, or domain containment. */
   private fetchPatterns(tab: Tab) {
     if (this.allowedDomains?.length) {
       return [{ urlPattern: "*", requestStage: "Request" }];
     }
     const patterns: any[] = this.blockTypes.map((resourceType) => ({ resourceType, requestStage: "Request" }));
     for (const r of tab.routes) patterns.push({ urlPattern: r.pattern || "*", requestStage: "Request" });
+    for (const m of tab.mocks) patterns.push({ urlPattern: m.rule.pattern || "*", requestStage: "Request" });
+    if (tab.replay) patterns.push({ urlPattern: tab.replay.pattern || "*", requestStage: "Request" });
     return patterns;
   }
 
@@ -433,7 +443,7 @@ export class Browser {
     const vp = this.opts.viewport ? { width: this.opts.viewport.width, height: this.opts.viewport.height } : { width: 1280, height: 800 };
     const tab: Tab = {
       targetId, sessionId, refs: newRefTable(), inflight: new Map(), lastNet: Date.now(), url: "", title: "",
-      navAt: 0, loadAt: 0, fullLoadAt: 0, docEpoch: 1, oopifs: new Map(), rev: 0, requests: new Map(), routes: [],
+      navAt: 0, loadAt: 0, fullLoadAt: 0, docEpoch: 1, oopifs: new Map(), rev: 0, requests: new Map(), routes: [], mocks: [],
       fetchEnabled: false, axIndex: new SnapshotIndex(), domNodeToBackend: new Map(), dirtyBackendIds: new Set(), dirtyFullRebuild: true, unsubs: [], waiters: new Set(), userOwned, lifecycleState: "live", viewport: vp,
     };
     this.tabs.set(targetId, tab);
@@ -467,6 +477,28 @@ export class Browser {
         if (typeof p.encodedDataLength === "number") r.size = p.encodedDataLength;
         if (this.flowCaptureListener && (r.type === "XHR" || r.type === "Fetch")) {
           this.flowCaptureListener({ tabId: tab.targetId, sessionId: s, request: r });
+        }
+        if (tab.recording && r.status !== undefined && matchGlob(r.url, tab.recording.pattern)) {
+          const rec = tab.recording;
+          const snap = { method: r.method, url: r.url, status: r.status, mime: r.mime ?? "application/octet-stream", headers: r.responseHeaders };
+          const task = this.cdp.send<any>("Network.getResponseBody", { requestId: p.requestId }, s)
+            .then((bodyRes) => {
+              const safeUrl = redactFlightUrl(snap.url, 1024);
+              rec.exchanges.push({
+                method: snap.method.toUpperCase(),
+                url: safeUrl,
+                key: normalizeExchangeKey(snap.method, snap.url),
+                status: snap.status,
+                mime: snap.mime,
+                headers: sanitizeRecordedHeaders(snap.headers),
+                body: String(bodyRes?.body ?? ""),
+                base64Encoded: !!bodyRes?.base64Encoded,
+                recordedAt: new Date().toISOString(),
+              });
+            })
+            .catch(() => {})
+            .finally(() => { rec.inflight.delete(task); });
+          rec.inflight.add(task);
         }
       }
     };
@@ -570,6 +602,61 @@ export class Browser {
         this.cdp.send("Fetch.failRequest", { requestId: p.requestId, errorReason: "BlockedByClient" }, s).catch(() => {});
         return;
       }
+      // 1. Offline VCR replay takes highest precedence for matching recorded exchanges.
+      if (tab.replay && matchGlob(p.request.url, tab.replay.pattern)) {
+        const ex = matchReplayExchange(tab.replay, p.request.method, p.request.url);
+        if (ex) {
+          const responseHeaders = Object.entries(ex.headers).map(([name, value]) => ({ name, value }));
+          if (!responseHeaders.some((h) => h.name.toLowerCase() === "content-type")) {
+            responseHeaders.push({ name: "Content-Type", value: ex.mime || "application/json; charset=utf-8" });
+          }
+          this.cdp.send("Fetch.fulfillRequest", {
+            requestId: p.requestId,
+            responseCode: ex.status,
+            responseHeaders,
+            body: ex.base64Encoded ? ex.body : Buffer.from(ex.body, "utf8").toString("base64"),
+          }, s).catch(() => {});
+          return;
+        }
+        if (tab.replay.strict) {
+          const errBody = JSON.stringify({ error: "unmatched mock replay request", method: p.request.method, url: redactFlightUrl(p.request.url) });
+          this.cdp.send("Fetch.fulfillRequest", {
+            requestId: p.requestId,
+            responseCode: 404,
+            responseHeaders: [{ name: "Content-Type", value: "application/json; charset=utf-8" }],
+            body: Buffer.from(errBody, "utf8").toString("base64"),
+          }, s).catch(() => {});
+          return;
+        }
+      }
+      // 2. Declarative mocks & seeded chaos rules (last matching rule wins).
+      const mockEntry = [...tab.mocks].reverse().find((m) =>
+        ruleMatchesRequest(m.rule, { url: p.request.url, method: p.request.method, resourceType: p.resourceType }));
+      if (mockEntry) {
+        const decision = evaluateMockRule(mockEntry.rule, mockEntry.rng, { method: p.request.method });
+        const runDecision = () => {
+          if (decision.action === "abort") {
+            this.cdp.send("Fetch.failRequest", { requestId: p.requestId, errorReason: "Aborted" }, s).catch(() => {});
+          } else if (decision.action === "fulfill") {
+            this.cdp.send("Fetch.fulfillRequest", {
+              requestId: p.requestId,
+              responseCode: decision.status,
+              responseHeaders: decision.headers,
+              body: decision.body,
+            }, s).catch(() => {});
+          } else {
+            this.cdp.send("Fetch.continueRequest", { requestId: p.requestId }, s).catch(() => {});
+          }
+        };
+        if (decision.delayMs > 0) {
+          const timer = setTimeout(runDecision, decision.delayMs);
+          timer.unref?.();
+        } else {
+          runDecision();
+        }
+        return;
+      }
+      // 3. Existing `network route` rules.
       const route = [...tab.routes].reverse().find((r) =>
         matchGlob(p.request.url, r.pattern) && (!r.resourceTypes?.length || r.resourceTypes.includes(p.resourceType)));
       if (route?.abort) {
@@ -2814,6 +2901,109 @@ export class Browser {
     const tab = this.tab();
     tab.routes = pattern ? tab.routes.filter((r) => r.pattern !== pattern) : [];
     await this.refreshFetch(tab);
+  }
+
+  // ---- declarative mock, chaos & VCR replay -----------------------------
+
+  private mockSeq = 0;
+
+  async addMock(input: MockRuleInput): Promise<MockRule> {
+    const tab = this.tab();
+    const id = input.id?.trim() || `mock-${++this.mockSeq}`;
+    const rule: MockRule = {
+      ...input,
+      id,
+      method: input.method ? input.method.toUpperCase() : undefined,
+      hits: 0,
+      chaosFailures: 0,
+      createdAt: new Date().toISOString(),
+    };
+    const rng = input.seed !== undefined ? createSeededRng(input.seed) : Math.random;
+    const idx = tab.mocks.findIndex((m) => m.rule.id === id);
+    if (idx >= 0) tab.mocks[idx] = { rule, rng };
+    else tab.mocks.push({ rule, rng });
+    await this.refreshFetch(tab);
+    return rule;
+  }
+
+  listMocks() {
+    const tab = this.tab();
+    return {
+      rules: tab.mocks.map((m) => ({ ...m.rule })),
+      replay: tab.replay
+        ? {
+            file: tab.replay.file,
+            pattern: tab.replay.pattern,
+            strict: tab.replay.strict,
+            exchanges: tab.replay.exchanges.length,
+            hits: tab.replay.hits,
+            misses: tab.replay.misses,
+          }
+        : null,
+      recording: tab.recording
+        ? {
+            pattern: tab.recording.pattern,
+            outPath: tab.recording.outPath,
+            captured: tab.recording.exchanges.length,
+          }
+        : null,
+    };
+  }
+
+  async removeMock(id: string): Promise<boolean> {
+    const tab = this.tab();
+    const before = tab.mocks.length;
+    tab.mocks = tab.mocks.filter((m) => m.rule.id !== id);
+    await this.refreshFetch(tab);
+    return tab.mocks.length < before;
+  }
+
+  async clearMocks(): Promise<void> {
+    const tab = this.tab();
+    tab.mocks = [];
+    tab.replay = undefined;
+    await this.refreshFetch(tab);
+  }
+
+  mockRecordStart(pattern: string, outPath: string) {
+    const tab = this.tab();
+    if (tab.recording) throw new Error(`already recording mocks to ${tab.recording.outPath}; run \`mb mock record stop\` first`);
+    tab.recording = { pattern: pattern || "*", outPath, exchanges: [], inflight: new Set() };
+    return { pattern: tab.recording.pattern, outPath };
+  }
+
+  async mockRecordStop() {
+    const tab = this.tab();
+    const rec = tab.recording;
+    if (!rec) throw new Error("no mock recording is active");
+    tab.recording = undefined;
+    if (rec.inflight.size) await Promise.allSettled([...rec.inflight]);
+    saveMockFixture(rec.outPath, rec.pattern, rec.exchanges);
+    return { outPath: rec.outPath, pattern: rec.pattern, count: rec.exchanges.length };
+  }
+
+  async mockReplayStart(filePath: string, opts: { strict?: boolean } = {}) {
+    const tab = this.tab();
+    const fixture = loadMockFixture(filePath);
+    tab.replay = {
+      file: filePath,
+      pattern: fixture.pattern || "*",
+      strict: !!opts.strict,
+      exchanges: fixture.exchanges,
+      cursors: new Map(),
+      hits: 0,
+      misses: 0,
+    };
+    await this.refreshFetch(tab);
+    return { file: filePath, pattern: tab.replay.pattern, strict: tab.replay.strict, exchanges: fixture.exchanges.length };
+  }
+
+  async mockReplayStop(): Promise<boolean> {
+    const tab = this.tab();
+    const had = !!tab.replay;
+    tab.replay = undefined;
+    await this.refreshFetch(tab);
+    return had;
   }
 
   async traceStart() {

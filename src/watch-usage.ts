@@ -1,5 +1,5 @@
 // Help text shared by the command table and the local watch command handler.
-export const WATCH_USAGE = "watch add <url|owner/repo> … | watch test <url> … | watch list | watch check [name|all] | watch explain <name> | watch pause|resume|edit|remove <name> | watch logs|history [name] | watch run | watch install-service";
+export const WATCH_USAGE = "watch add <url|owner/repo> … | watch test <url> … | watch list | watch check [name|all] | watch explain <name> | watch pause|resume|edit|remove <name> | watch logs|history [name] | watch export|import | watch run | watch install-service|uninstall-service";
 
 export const WATCH_HELP = `usage: mb watch <command> [options]
 
@@ -40,6 +40,10 @@ commands:
   logs [name]            recent fired/error/auth-expired/baseline events
   explain <name> [--json]  show tier, fallback, scheduling, confirmation and cooldown without a check
   history <name>         recent extracted value timeline (trend)
+  export [name...] [--output FILE]
+                         export portable secret-free watcher JSON (omits raw headers & vault keys)
+  import <FILE|-> [--overwrite] [--json]
+                         import watchers from exported JSON (skips existing unless --overwrite)
   run [--json] [--browser-idle 60s] [--low-memory]
                          foreground loop for CI/systemd; idle Chrome sleeps after 60s (Ctrl-C to stop)
                          takes the scheduler over from a background daemon; emits a startup warning when
@@ -47,6 +51,8 @@ commands:
   install-service [--print] [--user monad] [--home /var/lib/monad-browser] [--service monad-browser-watch]
                          install a hardened Linux systemd unit isolated under a non-root system user
                          (default: monad, mode 0700 home); refuses root; --print previews the unit
+  uninstall-service [--service monad-browser-watch] [--json]
+                         stop, disable and remove the watch systemd unit (preserves state dir & user)
 
 conditions:
   RSS/release text filters match new entries by ID, then link or title.

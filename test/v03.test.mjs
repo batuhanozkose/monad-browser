@@ -244,8 +244,8 @@ after(() => {
   try { rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore */ }
 });
 
-test("SDK exports & version 0.3.4", () => {
-  assert.equal(VERSION, "0.3.4");
+test("SDK exports & version 0.3.5", () => {
+  assert.equal(VERSION, "0.3.5");
   assert.equal(typeof Browser, "function");
   assert.equal(typeof ActionError, "function");
   assert.equal(detectNotifyFormat("https://hooks.slack.com/services/a/b/c"), "slack");

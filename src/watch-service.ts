@@ -1,6 +1,6 @@
 // Hardened Linux systemd service generator and installer for `mb watch run`.
 // Isolates the watch daemon under a dedicated non-root system user (`monad` by default).
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 
@@ -47,6 +47,7 @@ export type WatchServiceDeps = {
   mkdir?: (p: string, mode: number) => void;
   chmod?: (p: string, mode: number) => void;
   writeFile?: (p: string, content: string, mode: number) => void;
+  unlink?: (p: string) => void;
   exec?: (cmd: string, args: string[]) => { status: number | null; stdout: string; stderr: string; error?: Error };
   envPath?: string;
 };
@@ -313,5 +314,58 @@ export function formatInstallServiceResult(res: WatchServiceResult): string {
       `  note: detected existing root state at ${LEGACY_ROOT_STATE_DIR}; migrate it to ${res.homeDir}/.monad-browser (chown -R ${res.user}:${res.group}) and restart ${res.serviceName}.service`,
     );
   }
+  return lines.join("\n");
+}
+
+export type UninstallWatchServiceResult = {
+  serviceName: string;
+  unitPath: string;
+  stopped: boolean;
+  removed: boolean;
+};
+
+export function uninstallWatchService(
+  opts: { serviceName?: string } = {},
+  deps: WatchServiceDeps = {},
+): UninstallWatchServiceResult {
+  const cfg = validateServiceOptions({ serviceName: opts.serviceName });
+  const platform = deps.platform ?? process.platform;
+  const getuid = deps.getuid ?? (() => process.getuid?.());
+  const exists = deps.exists ?? existsSync;
+  const unlink = deps.unlink ?? ((p) => rmSync(p, { force: true }));
+  const exec = deps.exec ?? defaultExec;
+
+  if (platform !== "linux") {
+    throw new Error(`systemd service removal is only supported on Linux (detected: ${platform})`);
+  }
+  if (getuid() !== 0) {
+    throw new Error("removing the systemd service requires root privileges; run with `sudo mb watch uninstall-service`");
+  }
+
+  const unitPath = join(SYSTEMD_UNIT_DIR, `${cfg.serviceName}.service`);
+  const disable = exec("systemctl", ["disable", "--now", `${cfg.serviceName}.service`]);
+  const stopped = !disable.error && disable.status === 0;
+
+  let removed = false;
+  if (exists(unitPath)) {
+    unlink(unitPath);
+    removed = true;
+  }
+
+  runOrThrow(exec, "systemctl", ["daemon-reload"]);
+  return {
+    serviceName: cfg.serviceName,
+    unitPath,
+    stopped,
+    removed,
+  };
+}
+
+export function formatUninstallServiceResult(res: UninstallWatchServiceResult): string {
+  const lines = [
+    `ok uninstalled ${res.serviceName}.service (${res.removed ? `removed ${res.unitPath}` : "unit file already absent"})`,
+    `  systemd: ${res.stopped ? "disabled and stopped" : "not active"}, daemon reloaded`,
+    `  note: system user and state directory were preserved (remove manually if no longer needed)`,
+  ];
   return lines.join("\n");
 }

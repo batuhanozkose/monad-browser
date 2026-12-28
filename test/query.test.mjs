@@ -41,6 +41,13 @@ test("Browser.query extracts structured fields in one round trip on real Chrome 
       { title: "Ürün 1", price: "₺199", href: "/p/1" },
       { title: "Ürün 2", price: null, href: "/p/2" },
     ]);
+
+    // 3. Test self alias and matching rootSelector directly (e.g. `mb query h1 --field title=h1`)
+    await b.goto("data:text/html;charset=utf-8," + encodeURIComponent(`<h1>Example Domain</h1>`));
+    const headings = await b.query("h1", ["title=h1", "selfText=self", "dotText=."], { limit: 5 });
+    assert.deepEqual(headings, [
+      { title: "Example Domain", selfText: "Example Domain", dotText: "Example Domain" },
+    ]);
   } finally {
     await b.close();
   }

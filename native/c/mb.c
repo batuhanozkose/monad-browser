@@ -117,7 +117,8 @@ static const char *const VALUE_LAUNCH[] = {
 
 static const char *const NODE_ONLY[] = {
   "", "help", "--help", "-h", "version", "--version", "mcp", "install-skill",
-  "sessions", "start", "watch", "doctor", "skills", "profiles", "install", "observe", NULL
+  "sessions", "start", "watch", "doctor", "skills", "profiles", "install", "observe",
+  "map", "crawl", "audit", "assert", NULL
 };
 
 static void state_dir(char *out, size_t sz) {

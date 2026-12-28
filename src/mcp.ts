@@ -211,20 +211,46 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "browser_command",
-    description: "Pass CLI argv without launch flags. query ROOT --field title=h2 extracts rows. observe --selector CSS --count N --jsonl returns collected events in one response. watch explain NAME --json reads tier and fallback without checking. flow record start --recover stores button IDs and labels for same-origin click recovery. Also supports tabs, cookies, network, auth, webmcp, live, trace, skills and diff. Use the CLI for --profile.",
+    description: "Pass CLI argv without launch flags. Supports query, observe, audit (A11y/Security/SEO/Perf), map/crawl (local site mapper & Markdown crawler), mock/chaos (network mocking, latency/failure injection & VCR record/replay), assert (declarative smoke tests + JUnit), watch (add/check/explain/export/import), flow, tabs, cookies, network, auth, webmcp, live, trace, skills and diff. Use the CLI for --profile.",
     inputSchema: obj({ argv: { type: "array", items: { type: "string" } } }, ["argv"]),
     argv: (a) => { assertSafeArgv(a.argv); return a.argv; },
   },
 ];
 
-/** Handle CLI-local / browserless commands in-process so MCP agents can manage watch, auth, profiles, skills, flows & doctor. */
+/** Handle CLI-local / browserless commands in-process so MCP agents can manage watch, map, crawl, audit, assert, auth, profiles, skills, flows & doctor. */
 async function tryRunLocalMcp(argv: string[], session: string, launch: string[]): Promise<{ ok: boolean; out?: string; error?: string } | null> {
   const cmd = argv[0];
   try {
+    if (cmd === "map") {
+      const { runMapCli } = await import("./local-cli.js");
+      const r = await runMapCli(argv.slice(1));
+      return { ok: true, out: r.out ?? "" };
+    }
+    if (cmd === "crawl") {
+      const { runCrawlCli } = await import("./local-cli.js");
+      const r = await runCrawlCli(argv.slice(1), { cwd: process.cwd() });
+      return { ok: true, out: r.out ?? "" };
+    }
+    if (cmd === "audit") {
+      // No-URL audit runs against the warm daemon tab; URL audit runs isolated locally.
+      const hasUrl = argv.slice(1).some((a, idx, arr) => !a.startsWith("-") && (idx === 0 || !["--only", "--fail-under", "--fail-on", "--auth", "--timeout"].includes(arr[idx - 1])));
+      if (!hasUrl) return null;
+      const { runAuditCli } = await import("./local-cli.js");
+      const r = await runAuditCli(argv.slice(1));
+      return { ok: (r.exitCode ?? 0) === 0, out: r.out ?? "", ...(r.exitCode ? { error: r.out || "audit gate failed" } : {}) };
+    }
+    if (cmd === "assert") {
+      const { runAssertCli } = await import("./local-cli.js");
+      const r = await runAssertCli(argv.slice(1), { cwd: process.cwd() });
+      return { ok: (r.exitCode ?? 0) === 0, out: r.out ?? "", ...(r.exitCode ? { error: r.out || "assertions failed" } : {}) };
+    }
     if (cmd === "watch") {
       if (argv[1] === "run") return { ok: false, error: "watch run is a foreground loop; use watch add/check/list/logs/history in MCP" };
       if (argv[1] === "install-service" && !argv.includes("--print")) {
         return { ok: false, error: "watch install-service modifies system users and systemd units; run `sudo mb watch install-service` in your terminal (or pass --print to preview)" };
+      }
+      if (argv[1] === "uninstall-service") {
+        return { ok: false, error: "watch uninstall-service modifies systemd units; run `sudo mb watch uninstall-service` in your terminal" };
       }
       const { runWatchCommand } = await import("./watch-cli.js");
       const r = await runWatchCommand(argv.slice(1), { cwd: process.cwd() });
@@ -243,8 +269,9 @@ async function tryRunLocalMcp(argv: string[], session: string, launch: string[])
       return { ok: true, out };
     }
     if (cmd === "doctor") {
-      const { doctor } = await import("./doctor.js");
-      return { ok: true, out: doctor(argv.includes("--fix")) };
+      const { doctor, doctorReport } = await import("./doctor.js");
+      const fix = argv.includes("--fix");
+      return { ok: true, out: argv.includes("--json") ? JSON.stringify(doctorReport(fix), null, 2) : doctor(fix) };
     }
     if (cmd === "skills") {
       const { listSkills, getSkill, skillPath } = await import("./skill.js");
@@ -259,6 +286,7 @@ async function tryRunLocalMcp(argv: string[], session: string, launch: string[])
       if (sub === "login" || sub === "save-session") return null; // daemon handles these
       if (sub === "capture") return { ok: false, error: "auth capture is interactive (human login); run `mb auth capture <name> <url>` in the user's terminal" };
       if (sub === "save") return { ok: false, error: "do not pass passwords through MCP; ask the user to run `mb auth save` or `mb auth capture` in their terminal" };
+      if (sub === "rotate-key") return { ok: false, error: "auth rotate-key re-encrypts the local vault key; run `mb auth rotate-key` in your terminal" };
       const { deleteAuthProfile, getVaultEntry, listAuthProfiles, toMetadata } = await import("./auth.js");
       const json = argv.includes("--json");
       if (sub === "list") {

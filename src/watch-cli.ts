@@ -1,4 +1,5 @@
 // `mb watch …` CLI handler: add, test (dry-run), list, check, pause, resume, edit, remove, logs, history, run.
+import { readFileSync, writeFileSync } from "node:fs";
 import { loginWithVault } from "./auth.js";
 import type { Browser, IsolatedRenderOptions, IsolatedRenderResult } from "./browser.js";
 import { parseArgs } from "./commands.js";
@@ -9,11 +10,13 @@ import { paint, type Ui } from "./ui/color.js";
 import { renderWatchAdd, renderWatchError, renderWatchFire, renderWatchList, renderWatchLogs, renderWatchRemove } from "./ui/watch.js";
 import type { NotifyFormat } from "./watch-notify.js";
 import {
-  addWatch, checkWatches, editWatch, formatCheckError, formatDuration, formatFire, iso,
+  addWatch, checkWatches, editWatch, exportWatches, formatCheckError, formatDuration, formatFire, importWatches, iso,
   parseIdleMs, pauseWatch, publicEvent, publicOutcome, publicWatch, readLogs, readWatchFile, readWatchHistory,
   removeWatch, resumeWatch, runWatchForeground, testWatch, type AuthCheck, type CheckOutcome, type Watch,
 } from "./watch.js";
-import { formatInstallServiceResult, installWatchService } from "./watch-service.js";
+import {
+  formatInstallServiceResult, formatUninstallServiceResult, installWatchService, uninstallWatchService,
+} from "./watch-service.js";
 
 export type WatchCommandResult = { out?: string; startDaemon?: boolean; exitCode?: number };
 type Opts = { cwd: string; ui?: Ui };
@@ -42,7 +45,7 @@ const WATCH_KNOWN_FLAGS = new Set([
   "auth", "state", "profile", "header", "headers", "auth-check", "expect-url", "login-url",
   "auto-reauth", "confirm", "cooldown", "threshold", "exec", "notify", "notify-url",
   "notify-format", "json", "limit", "help", "browser-idle", "low-memory",
-  "user", "group", "home", "service", "bin", "output", "print", "no-enable", "no-low-memory",
+  "user", "group", "home", "service", "bin", "output", "print", "no-enable", "no-low-memory", "overwrite",
 ]);
 
 function parseBlockResources(flags: Record<string, string | boolean>): boolean | undefined {
@@ -404,6 +407,41 @@ export async function runWatchCommand(argv: string[], opts: Opts): Promise<Watch
     }
   }
 
+  if (sub === "export") {
+    const bundle = exportWatches(args.length ? args : undefined);
+    const body = JSON.stringify(bundle, null, 2);
+    const outPath = str(flags, "output");
+    if (outPath) {
+      writeFileSync(outPath, body + "\n", "utf8");
+      return {
+        out: json
+          ? JSON.stringify({ exported: bundle.watches.length, output: outPath, omittedSecrets: bundle.omittedSecrets })
+          : `ok exported ${bundle.watches.length} watcher(s) -> ${outPath}${bundle.omittedSecrets.length ? ` (omitted secrets: ${bundle.omittedSecrets.join(", ")})` : ""}`,
+      };
+    }
+    return { out: body };
+  }
+
+  if (sub === "import") {
+    if (args.length !== 1) throw new Error("usage: mb watch import <FILE|-> [--overwrite] [--json]");
+    const src = args[0];
+    let raw = "";
+    if (src === "-") {
+      const chunks: Buffer[] = [];
+      for await (const c of process.stdin) chunks.push(c as Buffer);
+      raw = Buffer.concat(chunks).toString("utf8");
+    } else {
+      raw = readFileSync(src, "utf8");
+    }
+    const parsed = JSON.parse(raw);
+    const res = await importWatches(parsed, { overwrite: !!flags.overwrite, cwd: opts.cwd });
+    const summary = `ok imported ${res.imported.length}, overwritten ${res.overwritten.length}, skipped ${res.skipped.length}`;
+    return {
+      out: json ? JSON.stringify(res, null, 2) : summary,
+      startDaemon: res.imported.length + res.overwritten.length > 0,
+    };
+  }
+
   if (sub === "install-service") {
     if (args.length) {
       throw new Error(
@@ -423,6 +461,12 @@ export async function runWatchCommand(argv: string[], opts: Opts): Promise<Watch
       enable: !flags["no-enable"],
     });
     return { out: json ? JSON.stringify(res, null, 2) : formatInstallServiceResult(res) };
+  }
+
+  if (sub === "uninstall-service") {
+    if (args.length) throw new Error("usage: mb watch uninstall-service [--service monad-browser-watch] [--json]");
+    const res = uninstallWatchService({ serviceName: str(flags, "service") });
+    return { out: json ? JSON.stringify(res, null, 2) : formatUninstallServiceResult(res) };
   }
 
   throw new Error(WATCH_HELP);

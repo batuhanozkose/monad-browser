@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import type { Browser } from "./browser.js";
 import { matchGlob, renderDiff } from "./diff.js";
+import { formatAuditMarkdown, formatAuditText, parseAuditCategories, runPageAudit } from "./audit.js";
+import { parseDelayMs, parseLatencyRange } from "./mock.js";
 import { formatObserveJsonl } from "./observe.js";
 import { filterSections, htmlToText, outlineMarkdown } from "./read.js";
 import { DEFAULT_MAX_LINES } from "./snapshot.js";
@@ -49,11 +51,13 @@ export function parseArgs(argv: string[]): { args: string[]; flags: Flags; multi
   return { args, flags, multi };
 }
 const BOOL_FLAGS = new Set([
-  "full", "interactive", "json", "no-snapshot", "snapshot", "headful", "diff", "submit", "cache",
+  "full", "interactive", "json", "jsonl", "no-snapshot", "snapshot", "headful", "diff", "submit", "cache",
   "annotate", "if-changed", "raw", "require-md", "outline", "abort", "landscape", "print-background",
   "mobile", "exact", "reduced-motion", "no-reduced-motion", "http-only", "secure", "clear", "new-tab",
-  "fix", "help", "all", "save", "load", "render", "watch-only", "viewport-only", "force",
+  "fix", "help", "all", "save", "load", "render", "no-render", "watch-only", "viewport-only", "force",
   "auto-connect", "capture-flow", "no-navigate", "password-stdin", "auto-reauth", "no-hints", "low-memory", "recover",
+  "same-origin", "all-origins", "ignore-robots", "markdown", "strict", "no-console-errors", "no-failed-requests",
+  "print", "no-enable", "no-low-memory", "overwrite", "block-resources", "no-block-resources",
 ]);
 const SHORT: Record<string, string> = { i: "interactive", f: "full", s: "snapshot", d: "diff", b: "baseline" };
 
@@ -852,6 +856,148 @@ export const COMMANDS: Record<string, Cmd> = {
       throw new Error(`usage: ${this.usage}`);
     },
   },
+  audit: {
+    usage: "audit [url] [--only a11y,security,seo,perf] [--fail-under N] [--fail-on error|warn] [--auth NAME] [--markdown] [--json] [--timeout MS]",
+    async run(ctx, args, flags) {
+      const only = typeof flags.only === "string" ? parseAuditCategories(flags.only) : undefined;
+      const report = await runPageAudit(ctx.browser, {
+        url: args[0],
+        only,
+        timeoutMs: flags.timeout !== undefined ? Number(flags.timeout) : undefined,
+      });
+      if (flags.json) return JSON.stringify(report, null, 2);
+      if (flags.markdown) return formatAuditMarkdown(report);
+      return formatAuditText(report);
+    },
+  },
+  mock: {
+    usage: "mock add <pattern> [--status N] [--body STR | --file PATH] [--header K:V] [--content-type MIME] [--method VERB] [--delay DUR] [--allow-origin ORIG] [--times N] [--abort] | mock chaos <pattern> [--fail-rate 0..1] [--status N] [--body STR] [--latency MIN..MAX] [--seed N] [--method VERB] | mock list [--json] | mock remove <id> | mock clear | mock record start [pattern] --out FILE | mock record stop [--json] | mock replay <file> [--strict] | mock replay --clear",
+    async run(ctx, args, flags, multi) {
+      const sub = args[0];
+      if (!sub) throw new Error(`usage: mb ${this.usage}`);
+      const b = ctx.browser;
+      const parseHeaders = () => {
+        const out: Record<string, string> = {};
+        const list = multi?.header?.length ? multi.header : (typeof flags.header === "string" ? [flags.header] : []);
+        for (const raw of list) {
+          const idx = raw.indexOf(":");
+          if (idx <= 0) throw new Error('--header must be "Key: Value"');
+          out[raw.slice(0, idx).trim()] = raw.slice(idx + 1).trim();
+        }
+        return Object.keys(out).length ? out : undefined;
+      };
+      if (sub === "add") {
+        const pattern = args[1];
+        if (!pattern) throw new Error("usage: mb mock add <pattern> [--status N] [--body STR | --file PATH] [--delay DUR] [--abort]");
+        let body = typeof flags.body === "string" ? flags.body : undefined;
+        let contentType = typeof flags["content-type"] === "string" ? flags["content-type"] : undefined;
+        if (typeof flags.file === "string") {
+          const fp = resolvePath(ctx.cwd, flags.file);
+          body = readFileSync(fp, "utf8");
+          if (!contentType && fp.endsWith(".json")) contentType = "application/json; charset=utf-8";
+          else if (!contentType && fp.endsWith(".html")) contentType = "text/html; charset=utf-8";
+          else if (!contentType && fp.endsWith(".txt")) contentType = "text/plain; charset=utf-8";
+        }
+        const rule = await b.addMock({
+          id: typeof flags.id === "string" ? flags.id : undefined,
+          pattern,
+          method: typeof flags.method === "string" ? flags.method : undefined,
+          status: flags.status !== undefined ? num(flags.status, 200) : undefined,
+          body,
+          contentType,
+          headers: parseHeaders(),
+          allowOrigin: typeof flags["allow-origin"] === "string" ? flags["allow-origin"] : undefined,
+          abort: !!flags.abort,
+          delayMs: typeof flags.delay === "string" ? parseDelayMs(flags.delay) : undefined,
+          latencyRangeMs: typeof flags.latency === "string" ? parseLatencyRange(flags.latency) : undefined,
+          times: flags.times !== undefined ? Number(flags.times) : undefined,
+          resourceTypes: typeof flags["resource-type"] === "string" ? flags["resource-type"].split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+        });
+        return flags.json ? JSON.stringify(rule, null, 2) : `ok mock ${rule.id} ${rule.method ? `${rule.method} ` : ""}${rule.pattern}${rule.abort ? " (abort)" : rule.status ? ` -> HTTP ${rule.status}` : ""}${rule.delayMs ? ` +${rule.delayMs}ms` : ""}`;
+      }
+      if (sub === "chaos") {
+        const pattern = args[1];
+        if (!pattern) throw new Error("usage: mb mock chaos <pattern> [--fail-rate 0..1] [--status 503] [--latency 200ms..1500ms] [--seed N]");
+        const failRate = flags["fail-rate"] !== undefined ? Number(flags["fail-rate"]) : 0.2;
+        if (!Number.isFinite(failRate) || failRate < 0 || failRate > 1) throw new Error("--fail-rate must be between 0 and 1");
+        const rule = await b.addMock({
+          id: typeof flags.id === "string" ? flags.id : undefined,
+          pattern,
+          method: typeof flags.method === "string" ? flags.method : undefined,
+          failRate,
+          failStatus: flags.status !== undefined ? num(flags.status, 503) : 503,
+          failBody: typeof flags.body === "string" ? flags.body : undefined,
+          latencyRangeMs: typeof flags.latency === "string" ? parseLatencyRange(flags.latency) : undefined,
+          delayMs: typeof flags.delay === "string" ? parseDelayMs(flags.delay) : undefined,
+          seed: flags.seed !== undefined ? Number(flags.seed) : undefined,
+          headers: parseHeaders(),
+          allowOrigin: typeof flags["allow-origin"] === "string" ? flags["allow-origin"] : undefined,
+        });
+        return flags.json
+          ? JSON.stringify(rule, null, 2)
+          : `ok chaos ${rule.id} ${rule.pattern} (failRate=${rule.failRate}, status=${rule.failStatus}${rule.latencyRangeMs ? `, latency=${rule.latencyRangeMs[0]}..${rule.latencyRangeMs[1]}ms` : ""}${rule.seed !== undefined ? `, seed=${rule.seed}` : ""})`;
+      }
+      if (sub === "list") {
+        const state = b.listMocks();
+        if (flags.json) return JSON.stringify(state, null, 2);
+        const lines: string[] = [];
+        if (state.replay) lines.push(`replay: ${state.replay.file} (pattern=${state.replay.pattern}, exchanges=${state.replay.exchanges}, strict=${state.replay.strict}, hits=${state.replay.hits}, misses=${state.replay.misses})`);
+        if (state.recording) lines.push(`recording: ${state.recording.pattern} -> ${state.recording.outPath} (${state.recording.captured} captured)`);
+        for (const r of state.rules) {
+          const bits = [r.id, r.method ?? "*", r.pattern, `hits=${r.hits}`];
+          if (r.failRate !== undefined) bits.push(`chaos=${Math.round(r.failRate * 100)}%->${r.failStatus ?? 503}`);
+          else if (r.abort) bits.push("abort");
+          else if (r.status !== undefined) bits.push(`HTTP ${r.status}`);
+          if (r.latencyRangeMs) bits.push(`latency=${r.latencyRangeMs[0]}..${r.latencyRangeMs[1]}ms`);
+          else if (r.delayMs) bits.push(`delay=${r.delayMs}ms`);
+          lines.push(bits.join("  "));
+        }
+        return lines.length ? lines.join("\n") : "(no active mocks)";
+      }
+      if (sub === "remove") {
+        need(args, 2, "mock remove <id>");
+        const removed = await b.removeMock(args[1]);
+        if (!removed) throw new Error(`no mock rule with id "${args[1]}"`);
+        return `ok removed mock ${args[1]}`;
+      }
+      if (sub === "clear") {
+        await b.clearMocks();
+        return "ok cleared mocks";
+      }
+      if (sub === "record") {
+        const action = args[1];
+        if (action === "start") {
+          const pattern = args[2] ?? "*";
+          const outRaw = typeof flags.out === "string" ? flags.out : (typeof flags.output === "string" ? flags.output : undefined);
+          if (!outRaw) throw new Error("usage: mb mock record start [pattern] --out <file.json>");
+          const r = b.mockRecordStart(pattern, resolvePath(ctx.cwd, outRaw));
+          return flags.json ? JSON.stringify(r) : `ok recording ${r.pattern} -> ${r.outPath}`;
+        }
+        if (action === "stop") {
+          const r = await b.mockRecordStop();
+          return flags.json ? JSON.stringify(r, null, 2) : `ok saved ${r.count} recorded exchange(s) -> ${r.outPath}`;
+        }
+        throw new Error("usage: mb mock record start [pattern] --out <file.json> | mb mock record stop");
+      }
+      if (sub === "replay") {
+        if (flags.clear || args[1] === "stop" || args[1] === "clear") {
+          await b.mockReplayStop();
+          return "ok stopped replay";
+        }
+        const fileArg = args[1];
+        if (!fileArg) throw new Error("usage: mb mock replay <file.json> [--strict] | mb mock replay --clear");
+        const r = await b.mockReplayStart(resolvePath(ctx.cwd, fileArg), { strict: !!flags.strict });
+        return flags.json ? JSON.stringify(r, null, 2) : `ok replaying ${r.exchanges} exchange(s) from ${r.file} (pattern=${r.pattern}, strict=${r.strict})`;
+      }
+      throw new Error(`usage: mb ${this.usage}`);
+    },
+  },
+  chaos: {
+    usage: "chaos <pattern> [--fail-rate 0..1] [--status 503] [--body STR] [--latency 200ms..1500ms] [--seed N] [--method VERB] [--json]",
+    async run(ctx, args, flags, multi) {
+      return COMMANDS.mock.run(ctx, ["chaos", ...args], flags, multi);
+    },
+  },
 };
 COMMANDS.goto = COMMANDS.open;
 COMMANDS.navigate = COMMANDS.open;
@@ -863,7 +1009,7 @@ COMMANDS.key = COMMANDS.press;
 export const EXTRA_USAGE: Record<string, string> = {
   start: "start [--cdp URL|PORT] [--auto-connect] [--headful] [--profile NAME|DIR] [--allowed-domains CSV] [--block image,font] [--low-memory]   start daemon explicitly",
   mcp: "mcp   run as an MCP server over stdio (same warm browser as the CLI)",
-  doctor: "doctor [--fix]   diagnose Chrome, state directory, vault and config (no browser)",
+  doctor: "doctor [--fix] [--json]   diagnose Chrome, state directory, permissions, vault and config (no browser)",
   install: "install [--full] [--force] [--check]   download Chrome for Testing if no local Chrome is installed",
   profiles: "profiles [--json]   list local Chrome/Brave/Edge/Arc profiles available for --profile <name>",
   skills: "skills list | skills get <name> | skills path [name]   version-matched agent skills",
@@ -872,6 +1018,9 @@ export const EXTRA_USAGE: Record<string, string> = {
   status: "status   show the current session status",
   sessions: "sessions   list running sessions",
   watch: WATCH_USAGE,
+  map: "map <url> [--max-urls N] [--depth N] [--include GLOB] [--exclude GLOB] [--all-origins] [--ignore-robots] [--auth NAME] [--timeout MS] [--json]   discover a site's URL map via robots.txt, sitemaps, llms.txt & links",
+  crawl: "crawl <url> [--max-pages N] [--depth N] [--concurrency N] [--include GLOB] [--exclude GLOB] [--all-origins] [--ignore-robots] [--render-mode auto|always|never] [--delay DUR] [--out-dir DIR] [--auth NAME] [--jsonl] [--json] [--timeout MS]   crawl a site into clean Markdown (HTTP-first with automatic Chrome SPA fallback)",
+  assert: "assert <url> [--status N] [--url-matches GLOB] [--title-contains STR] [--visible CSS] [--hidden CSS] [--text-contains STR] [--text-not-contains STR] [--count CSS=N] [--no-console-errors] [--no-failed-requests] [--max-ms N] [--auth NAME] [--screenshot-on-fail FILE] [--junit FILE] [--json] | assert --spec FILE [--base-url URL] [--auth NAME] [--screenshot-on-fail FILE] [--junit FILE] [--json]   run declarative browser smoke tests and CI assertions",
 };
 
 /** Usage for a command (including special-cased ones), so `<cmd> --help` never runs the command. */
@@ -885,7 +1034,7 @@ export function usageFor(name: string): string | undefined {
 // (plus the few only the implementation uses) so dispatch can reject the rest.
 const KNOWN_FLAGS = new Set([
   "interactive", "full", "snapshot", "diff", "baseline", "help",
-  "timeout", "file", "f", "props", "max", "name", "exact",
+  "timeout", "file", "f", "props", "max", "name", "exact", "id", "out", "resource-type",
   "viewport", "viewport-only", "selector", "root", "by", "modifiers", "threshold", "force", "allow-origin", "no-hints",
   "param", "output", "from", "to", "description", "where", "fields", "limit", "origin", "auth", "port", "no-navigate",
   // Global launch options are only read before the command; after it they stay ignored, as before.

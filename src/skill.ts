@@ -78,6 +78,11 @@ element is visible, stable, enabled and not covered; form commands enforce stric
 - Apply snapshot deltas only to the matching baseRevision. On a gap use \`mb snapshot --full --json\`. Use \`--priority interactive|content\` with focus or budget; the estimate excludes headers and diagnostics.
 - \`mb trace stop trace.json\` after \`mb trace start\` saves a sensitive Chrome trace plus a redacted trace.json.flight.jsonl snapshot summary. For revision guards use the SDK Browser.runBatch; inspect unknown effects before retrying.
 - \`mb watch explain <name> [--json]\` explains watcher scheduling, tier, fallback reason, and backoff/cooldown without triggering a check.
+- \`mb map <url> [--include GLOB] [--json]\` discovers site URLs via robots.txt, XML sitemaps, llms.txt & links without Chrome.
+- \`mb crawl <url> [--max-pages 25] [--depth 2] [--render-mode auto|always|never] [--out-dir ./corpus] [--jsonl]\` crawls a site into clean Markdown (HTTP-first with automatic Chrome SPA fallback).
+- \`mb audit [url] [--only a11y,security,seo,perf] [--fail-under 85] [--markdown] [--json]\` audits A11y, security headers/cookies, SEO and performance in one CDP pass.
+- \`mb mock add <glob> [--status N] [--body STR|--file FILE] [--delay 300ms]\`, \`mb chaos <glob> --fail-rate 0.2 --latency 200ms..1500ms --seed 42\`, and \`mb mock record start/stop\` + \`mb mock replay <file> [--strict]\` simulate network conditions & offline VCR replay without a proxy.
+- \`mb assert <url> [--status 200] [--visible CSS] [--no-console-errors] [--junit report.xml]\` or \`mb assert --spec smoke.mb.json [--screenshot-on-fail fail.png]\` runs zero-install declarative browser smoke tests.
 - \`mb diff snapshot\` compares with the last snapshot; \`mb diff url <a> <b>\` compares two pages.
 - \`mb screenshot out.png [--full] [--on @ref] [--annotate] [--if-changed] [--threshold 0.02]\` (\`--full --annotate\` works too); \`mb pdf out.pdf\`.
 - \`mb text [target]\` readable text; \`mb eval '<js>'\`; \`mb wait --idle|--url|--fn|--text|--state hidden\`.
@@ -88,8 +93,9 @@ element is visible, stable, enabled and not covered; form commands enforce stric
 - \`mb install\` downloads Chrome for Testing if no local browser is found.
 
 ## Watch 2.0 & Modular Skills
-- \`mb watch test <url> ...\` dry-runs without saving; \`mb watch add|list|check|pause|resume|edit|remove|logs|history|run|install-service\`.
-- Low-RAM VPS / systemd: \`sudo mb watch install-service\` creates a dedicated non-root \`monad\` user (\`/var/lib/monad-browser\`, mode \`0700\`) and installs a hardened systemd unit for \`mb watch run --browser-idle 60s --low-memory\` (use \`--print\` to preview; \`mb watch run\` warns if started as root).
+- \`mb watch test <url> ...\` dry-runs without saving; \`mb watch add|list|check|pause|resume|edit|remove|logs|history|export|import|run|install-service|uninstall-service\`.
+- Low-RAM VPS / systemd: \`sudo mb watch install-service\` creates a dedicated non-root \`monad\` user (\`/var/lib/monad-browser\`, mode \`0700\`) and installs a hardened systemd unit for \`mb watch run --browser-idle 60s --low-memory\` (use \`--print\` to preview; \`sudo mb watch uninstall-service\` removes the unit; \`mb watch run\` warns if started as root).
+- Diagnostics & vault security: \`mb doctor [--fix] [--json]\` checks permissions (\`0700\`/\`0600\`) and root usage; \`mb auth rotate-key\` rotates \`.vault-key\` and re-encrypts all vault and watch API auth entries.
 - Global low-memory browser flag: \`mb --low-memory open <url>\` (or \`MONAD_LOW_MEMORY=1\`).
 - Pull focused guides on demand: \`mb skills get watch\`, \`mb skills get auth\`, \`mb skills get flows\`.
 
@@ -117,7 +123,7 @@ Monitor authenticated dashboards, JSON APIs, visual charts, pages, RSS feeds and
    - Tier 1 (HTTP + ETag/304, zero Chrome): \`--extract text|css:<sel>|json:<path>\`
    - Tier 2: \`--extract 'network:**/api/metrics:data.revenue'\` requires two independent GET matches against rendered values. Headers are encrypted. Watch revalidates after an hour and falls back to rendering on drift. Auth, profile, header, extraction or render edits reset trust.
    - Tier 3 (Isolated Chrome BrowserContext — auto-blocks images/fonts/media and fulfills \`network:\` stylesheets with empty \`200 text/css\`; pass \`--no-block-resources\` to disable per watcher): \`--render --wait-for css:S|text:T|fn:JS [--no-block-resources] [--script plan.js] [--extract js:EXPR|snapshot|visual:#chart --threshold 0.05]\`
-   - Low-RAM VPS / systemd: \`sudo mb watch install-service\` installs a hardened systemd unit running \`mb watch run --browser-idle 60s --low-memory\` under a dedicated non-root \`monad\` user (\`/var/lib/monad-browser\`, mode \`0700\`); pass \`--print\` to preview. Running \`mb watch run\` directly as \`root\` emits a startup warning.
+   - Low-RAM VPS / systemd: \`sudo mb watch install-service\` installs a hardened systemd unit running \`mb watch run --browser-idle 60s --low-memory\` under a dedicated non-root \`monad\` user (\`/var/lib/monad-browser\`, mode \`0700\`); pass \`--print\` to preview, \`sudo mb watch uninstall-service\` to remove. Running \`mb watch run\` directly as \`root\` emits a startup warning.
 
 4. Guard against expired sessions (no false alarms):
    Add \`--auth-check 'css:.user-badge'\` or \`--expect-url '**/dashboard*'\` and \`--auto-reauth\`.
@@ -133,7 +139,8 @@ Monitor authenticated dashboards, JSON APIs, visual charts, pages, RSS feeds and
    - \`--notify <url|os> --notify-format auto|ntfy|slack|discord|telegram|json|os\`.
    - Diagnose without checking: \`mb watch explain NAME --json\` shows the tier, fallback reason, confirmation, backoff and cooldown.
    - \`mb watch check all\` claims up to four enabled watches at once. Pausing or editing invalidates pending results. Hooks run after persistence; timed-out commands are terminated. Keep MONAD_WARM_CONTEXTS at 0 unless measurements justify extra memory.
-   - Manage: \`mb watch list|check|pause|resume|edit|history|logs|remove|run|install-service\`.
+   - Backup/migrate definitions without secrets: \`mb watch export --output watches.json\` and \`mb watch import watches.json [--overwrite]\`.
+   - Manage: \`mb watch list|check|pause|resume|edit|history|logs|remove|export|import|run|install-service|uninstall-service\`.
 `;
 
 const AUTH_SKILL = `# monad-browser — Auth Vault & Chrome Profiles guide
@@ -154,6 +161,7 @@ Never put passwords in agent prompts or shell history.
    - \`watch\`: \`mb watch add <url> --auth <name> --auto-reauth ...\`
      Changing a watch's auth, state file or profile clears its discovered endpoint and cached API headers. Check \`mb watch explain NAME --json\` before assuming direct polling resumed.
    - Inspect metadata safely (no secrets): \`mb auth list\`, \`mb auth show <name>\`, \`mb auth delete <name>\`.
+   - Rotate encryption key safely: \`mb auth rotate-key\` generates a fresh 32-byte \`.vault-key\` and atomically re-encrypts all vault profiles and cached watch API auth headers.
 
 4. Reuse your existing desktop Chrome logins without locking Chrome:
    - \`mb profiles\` lists Chrome, Canary, Brave, Edge, Arc and Vivaldi profiles.
