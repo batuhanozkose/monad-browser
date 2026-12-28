@@ -62,7 +62,10 @@ export function buildQueryExpression(
       const root = list[i];
       const row = Object.create(null);
       for (const f of cfg.fields) {
-        const el = f.selector === "." || f.selector === ":scope" ? root : root.querySelector(f.selector);
+        const isSelf = f.selector === "." || f.selector === ":scope" || f.selector === "self";
+        const el = isSelf
+          ? root
+          : (root.querySelector(f.selector) ?? (f.selector === cfg.rootSelector ? root : null));
         if (!el) { row[f.name] = null; continue; }
         if (f.attr) {
           const v = el.getAttribute(f.attr);

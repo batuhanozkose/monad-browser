@@ -36,6 +36,7 @@ var nodeOnly = map[string]bool{
 	"": true, "help": true, "--help": true, "-h": true, "version": true, "--version": true,
 	"mcp": true, "install-skill": true, "sessions": true, "start": true,
 	"watch": true, "doctor": true, "skills": true, "profiles": true, "install": true, "observe": true,
+	"map": true, "crawl": true, "audit": true, "assert": true,
 }
 
 type ttyInfo struct {

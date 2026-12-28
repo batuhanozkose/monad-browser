@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -12,9 +12,16 @@ import {
   publicOutcome, publicWatch, readWatchFile, releasesFeedUrl, shouldFire, splitCommand,
   truncateBytes, watchFile, writeWatchFile, mutateWatchFile,
   parseIdleMs, claimDueWatches, claimWatches, applyOutcome, applyOutcomes, createOutcomeBatcher, checkWatches, acquireSchedulerLease, releaseSchedulerLease, MAX_EVENT_SUMMARY_BYTES,
-  addWatch, editWatch, pauseWatch, removeWatch, runExec, runWatchForeground, WATCH_LEASE_MS,
+  addWatch, editWatch, pauseWatch, removeWatch, runExec, runWatchForeground, WATCH_LEASE_MS, ROOT_WATCH_WARNING,
+  exportWatches, importWatches,
 } from "../dist/watch.js";
-import { parseBrowserIdleMs } from "../dist/watch-cli.js";
+import { parseBrowserIdleMs, runWatchCommand } from "../dist/watch-cli.js";
+import {
+  DEFAULT_SERVICE_HOME, DEFAULT_SERVICE_USER, LEGACY_ROOT_STATE_DIR,
+  formatInstallServiceResult, formatUninstallServiceResult, installWatchService, renderSystemdUnit, uninstallWatchService, validateServiceOptions,
+} from "../dist/watch-service.js";
+import { doctor, doctorReport } from "../dist/doctor.js";
+import { decryptJson, encryptJson, getVaultEntry, rotateVaultKey, saveAuthCredentials, vaultKeyPath } from "../dist/auth.js";
 import { extractCss, extractText, parseHtml, querySelectorAll } from "../dist/watch-html.js";
 import { feedValue, parseFeed } from "../dist/watch-feed.js";
 
@@ -793,3 +800,334 @@ test("checkWatch counts strictly 1 parity match per independent check: match the
     await new Promise((r) => srv.close(r));
   }
 });
+
+test("renderSystemdUnit generates hardened non-root monad unit and refuses root (#31)", () => {
+  const unit = renderSystemdUnit();
+  for (const expected of [
+    "User=monad",
+    "Group=monad",
+    `WorkingDirectory=${DEFAULT_SERVICE_HOME}`,
+    `Environment="HOME=${DEFAULT_SERVICE_HOME}"`,
+    "ExecStart=/usr/local/bin/mb watch run --browser-idle 60s --low-memory",
+    "Restart=always",
+    "RestartSec=10",
+    "NoNewPrivileges=true",
+    "PrivateTmp=true",
+    "ProtectSystem=strict",
+    "ProtectHome=true",
+    `ReadWritePaths=${DEFAULT_SERVICE_HOME}`,
+    "ProtectKernelTunables=true",
+    "ProtectKernelModules=true",
+    "ProtectControlGroups=true",
+    "LockPersonality=true",
+    "RestrictSUIDSGID=true",
+    "RestrictRealtime=true",
+    "UMask=0077",
+    "WantedBy=multi-user.target",
+  ]) {
+    assert.ok(unit.includes(expected), `unit must contain ${expected}`);
+  }
+
+  const noLowMem = renderSystemdUnit({ lowMemory: false, browserIdle: "5m", user: "watcher" });
+  assert.ok(noLowMem.includes("User=watcher"));
+  assert.ok(noLowMem.includes("Group=watcher"));
+  assert.ok(noLowMem.includes("ExecStart=/usr/local/bin/mb watch run --browser-idle 5m\n"));
+
+  assert.throws(() => validateServiceOptions({ user: "root" }), /refusing.*root/i);
+  assert.throws(() => validateServiceOptions({ user: "0" }), /refusing.*root/i);
+  assert.throws(() => validateServiceOptions({ group: "root" }), /refusing.*root/i);
+  assert.throws(() => validateServiceOptions({ homeDir: "/root" }), /refusing.*isolated/i);
+  assert.throws(() => validateServiceOptions({ homeDir: "/root/.monad-browser" }), /refusing.*isolated/i);
+  assert.throws(() => validateServiceOptions({ homeDir: "/" }), /refusing.*isolated/i);
+  assert.throws(() => validateServiceOptions({ homeDir: "relative/path" }), /absolute path/i);
+  assert.throws(() => validateServiceOptions({ homeDir: "/var/lib/foo\nExecStart=/bin/sh" }), /unsafe characters/i);
+  assert.throws(() => validateServiceOptions({ serviceName: "../evil" }), /invalid systemd service name/i);
+  assert.throws(() => validateServiceOptions({ browserIdle: "not-a-duration" }), /invalid --browser-idle/i);
+});
+
+test("installWatchService creates isolated monad user, chmod 0700 home, hardened unit, and enables systemd (#31)", () => {
+  const calls = [];
+  const written = [];
+  const chmods = [];
+  const res = installWatchService({}, {
+    platform: "linux",
+    getuid: () => 0,
+    exists: (p) => p === "/usr/local/bin/mb" || p === LEGACY_ROOT_STATE_DIR,
+    mkdir: (p, mode) => calls.push(["mkdir", p, mode]),
+    chmod: (p, mode) => chmods.push([p, mode]),
+    writeFile: (p, content, mode) => written.push([p, content, mode]),
+    exec: (cmd, args) => {
+      calls.push([cmd, ...args]);
+      if (cmd === "id") return { status: 1, stdout: "", stderr: "no such user" };
+      return { status: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  assert.equal(res.user, DEFAULT_SERVICE_USER);
+  assert.equal(res.userCreated, true);
+  assert.equal(res.enabled, true);
+  assert.equal(res.legacyRootStateDetected, true);
+  assert.equal(res.unitPath, "/etc/systemd/system/monad-browser-watch.service");
+
+  assert.deepEqual(calls[0], ["id", "-u", "monad"]);
+  assert.deepEqual(calls[1], [
+    "useradd", "--system", "--create-home",
+    "--home-dir", "/var/lib/monad-browser",
+    "--shell", "/usr/sbin/nologin", "monad",
+  ]);
+  assert.deepEqual(calls[2], ["mkdir", "/var/lib/monad-browser", 0o700]);
+  assert.deepEqual(calls[3], ["chown", "monad:monad", "/var/lib/monad-browser"]);
+  assert.deepEqual(chmods, [["/var/lib/monad-browser", 0o700]]);
+  assert.equal(written.length, 1);
+  assert.equal(written[0][0], "/etc/systemd/system/monad-browser-watch.service");
+  assert.equal(written[0][2], 0o644);
+  assert.ok(calls.some((c) => c[0] === "systemctl" && c[1] === "daemon-reload"));
+  assert.ok(calls.some((c) => c[0] === "systemctl" && c[1] === "enable" && c[2] === "--now" && c[3] === "monad-browser-watch.service"));
+
+  const summary = formatInstallServiceResult(res);
+  assert.ok(summary.includes("mode 0700"));
+  assert.ok(summary.includes(LEGACY_ROOT_STATE_DIR));
+
+  // Existing user + --no-enable skips useradd and systemctl enable
+  const calls2 = [];
+  const res2 = installWatchService({ enable: false }, {
+    platform: "linux",
+    getuid: () => 0,
+    exists: () => false,
+    mkdir: () => {},
+    chmod: () => {},
+    writeFile: () => {},
+    exec: (cmd, args) => {
+      calls2.push([cmd, ...args]);
+      return { status: 0, stdout: "999\n", stderr: "" };
+    },
+  });
+  assert.equal(res2.userCreated, false);
+  assert.equal(res2.enabled, false);
+  assert.ok(!calls2.some((c) => c[0] === "useradd"));
+  assert.ok(!calls2.some((c) => c[0] === "systemctl" && c[1] === "enable"));
+
+  // Non-root and non-Linux fail clearly unless --print or --output is used
+  assert.throws(
+    () => installWatchService({}, { platform: "linux", getuid: () => 1000 }),
+    /requires root privileges/i,
+  );
+  assert.throws(
+    () => installWatchService({}, { platform: "darwin", getuid: () => 0 }),
+    /only supported on Linux/i,
+  );
+  const preview = installWatchService({ print: true }, { platform: "darwin", getuid: () => 1000 });
+  assert.equal(preview.dryRun, true);
+  assert.ok(preview.unit.includes("User=monad"));
+});
+
+test("mb watch install-service CLI and scripts/install-watch-systemd.sh produce identical hardened units (#31)", async () => {
+  const cliPreview = await runWatchCommand(["install-service", "--print"], { cwd: process.cwd() });
+  assert.equal(cliPreview.out + "\n", renderSystemdUnit());
+
+  const cliJson = await runWatchCommand(["install-service", "--print", "--json"], { cwd: process.cwd() });
+  const parsed = JSON.parse(cliJson.out);
+  assert.equal(parsed.dryRun, true);
+  assert.equal(parsed.user, "monad");
+  assert.equal(parsed.homeDir, "/var/lib/monad-browser");
+
+  const dir = mkdtempSync(join(tmpdir(), "mb-systemd-out-"));
+  const outFile = join(dir, "monad-browser-watch.service");
+  await runWatchCommand(["install-service", "--output", outFile], { cwd: process.cwd() });
+  assert.equal(readFileSync(outFile, "utf8"), renderSystemdUnit());
+
+  if (process.platform !== "win32") {
+    const sh = spawnSync("bash", ["scripts/install-watch-systemd.sh", "--print"], { encoding: "utf8" });
+    assert.equal(sh.status, 0, sh.stderr);
+    assert.equal(sh.stdout, renderSystemdUnit());
+
+    const shRoot = spawnSync("bash", ["scripts/install-watch-systemd.sh", "--print", "--user", "root"], { encoding: "utf8" });
+    assert.notEqual(shRoot.status, 0);
+    assert.match(shRoot.stderr, /refusing.*root/i);
+  }
+});
+
+test("runWatchForeground emits startup warning when running as root without polluting stdout (#31)", async () => {
+  const prevHome = process.env.MONAD_HOME;
+  const dir = mkdtempSync(join(tmpdir(), "mb-root-warn-"));
+  process.env.MONAD_HOME = dir;
+  const stderrChunks = [];
+  const stdoutChunks = [];
+  const origErr = process.stderr.write.bind(process.stderr);
+  const origOut = process.stdout.write.bind(process.stdout);
+  process.stderr.write = (chunk) => { stderrChunks.push(String(chunk)); return true; };
+  process.stdout.write = (chunk) => { stdoutChunks.push(String(chunk)); return true; };
+  try {
+    await runWatchForeground({ json: true, isRoot: () => true });
+    assert.ok(stderrChunks.join("").includes(ROOT_WATCH_WARNING), "root warning must be emitted to stderr");
+    assert.equal(stdoutChunks.join(""), "", "stdout must remain clean JSONL");
+
+    stderrChunks.length = 0;
+    await runWatchForeground({ json: true, isRoot: () => false });
+    assert.ok(!stderrChunks.join("").includes(ROOT_WATCH_WARNING), "non-root run must not emit root warning");
+  } finally {
+    process.stderr.write = origErr;
+    process.stdout.write = origOut;
+    if (prevHome === undefined) delete process.env.MONAD_HOME;
+    else process.env.MONAD_HOME = prevHome;
+  }
+});
+
+test("doctor checks state dir & vault-key permissions, flags root, and --fix tightens modes", () => {
+  if (process.platform === "win32") return;
+  const dir = mkdtempSync(join(tmpdir(), "mb-doctor-sec-"));
+  const keyPath = join(dir, ".vault-key");
+  writeFileSync(keyPath, "a".repeat(64) + "\n", { mode: 0o644 });
+  chmodSync(dir, 0o755);
+  chmodSync(keyPath, 0o644);
+
+  const reportBefore = doctorReport(false, { platform: "linux", getuid: () => 0, stateDir: dir });
+  assert.ok(reportBefore.checks.some((c) => c.label === "user" && c.value.includes("root")));
+  assert.ok(reportBefore.checks.some((c) => c.label === "permissions" && c.status === "fail"));
+  assert.ok(reportBefore.checks.some((c) => c.label === "vault key permissions" && c.status === "fail"));
+
+  const textAfter = doctor(true, { platform: "linux", getuid: () => 1000, stateDir: dir });
+  assert.match(textAfter, /state directory permissions 700 \(tightened from 755\)/);
+  assert.match(textAfter, /vault key permissions 600 \(tightened from 644\)/);
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  assert.equal(statSync(keyPath).mode & 0o777, 0o600);
+});
+
+test("rotateVaultKey rotates .vault-key and re-encrypts both vault profiles and watch API auth caches", () => {
+  const prevHome = process.env.MONAD_HOME;
+  const prevEnvKey = process.env.MONAD_ENCRYPTION_KEY;
+  const dir = mkdtempSync(join(tmpdir(), "mb-rotate-key-"));
+  process.env.MONAD_HOME = dir;
+  delete process.env.MONAD_ENCRYPTION_KEY;
+  try {
+    saveAuthCredentials({
+      name: "dash",
+      url: "https://example.com/login",
+      username: "ada",
+      password: "super-secret-password",
+    });
+    const cacheDir = join(dir, "watch-cache");
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const apiAuthFile = join(cacheDir, "metrics.api-auth.enc.json");
+    writeFileSync(apiAuthFile, JSON.stringify(encryptJson({ Authorization: "Bearer tok-123" })) + "\n", { mode: 0o600 });
+
+    const oldKeyHex = readFileSync(vaultKeyPath(), "utf8").trim();
+    const res = rotateVaultKey();
+    assert.equal(res.rotated, true);
+    assert.equal(res.vaultEntries, 1);
+    assert.equal(res.watchApiAuthEntries, 1);
+
+    const newKeyHex = readFileSync(vaultKeyPath(), "utf8").trim();
+    assert.notEqual(newKeyHex, oldKeyHex);
+    assert.equal(newKeyHex.length, 64);
+
+    // Decryption succeeds with new key for both vault profile and watch API auth cache
+    const profile = getVaultEntry("dash");
+    assert.equal(profile.password, "super-secret-password");
+    const headers = decryptJson(JSON.parse(readFileSync(apiAuthFile, "utf8")));
+    assert.deepEqual(headers, { Authorization: "Bearer tok-123" });
+
+    // Refuses rotation when MONAD_ENCRYPTION_KEY env var is set
+    process.env.MONAD_ENCRYPTION_KEY = "b".repeat(64);
+    assert.throws(() => rotateVaultKey(), /MONAD_ENCRYPTION_KEY/);
+  } finally {
+    if (prevHome === undefined) delete process.env.MONAD_HOME;
+    else process.env.MONAD_HOME = prevHome;
+    if (prevEnvKey === undefined) delete process.env.MONAD_ENCRYPTION_KEY;
+    else process.env.MONAD_ENCRYPTION_KEY = prevEnvKey;
+  }
+});
+
+test("watch export and import transfer portable secret-free definitions cleanly", async () => {
+  const prevHome = process.env.MONAD_HOME;
+  const srcDir = mkdtempSync(join(tmpdir(), "mb-export-src-"));
+  const dstDir = mkdtempSync(join(tmpdir(), "mb-export-dst-"));
+  const outFile = join(srcDir, "watches-export.json");
+  process.env.MONAD_HOME = srcDir;
+  try {
+    writeWatchFile({
+      version: 1,
+      watches: [
+        {
+          id: "w-1",
+          name: "status",
+          kind: "page",
+          source: "https://example.com/status",
+          extract: { mode: "css", selector: "#status" },
+          condition: { op: "changed" },
+          everySeconds: 300,
+          render: false,
+          headers: { Authorization: "Bearer secret-should-not-export" },
+          notify: true,
+          notifyFormat: "ntfy",
+          cwd: srcDir,
+          enabled: true,
+          createdAt: 1000,
+          updatedAt: 1000,
+          nextCheckAt: 2000,
+          lastValue: "ok",
+          lastHash: "h1",
+          consecutiveErrors: 0,
+          totalFires: 3,
+          events: [{ at: 1000, kind: "baseline", summary: "ok" }],
+        },
+      ],
+    });
+
+    const bundle = exportWatches();
+    assert.equal(bundle.version, 1);
+    assert.equal(bundle.watches.length, 1);
+    assert.deepEqual(bundle.omittedSecrets, ["status:headers"]);
+    assert.equal("headers" in bundle.watches[0], false, "raw headers must never be exported");
+    assert.equal("lastValue" in bundle.watches[0], false, "ephemeral runtime state must be excluded");
+
+    await runWatchCommand(["export", "--output", outFile], { cwd: srcDir });
+    const exportedJson = JSON.parse(readFileSync(outFile, "utf8"));
+    assert.equal(exportedJson.watches[0].name, "status");
+
+    // Import into fresh MONAD_HOME
+    process.env.MONAD_HOME = dstDir;
+    const r1 = await importWatches(exportedJson, { cwd: dstDir });
+    assert.deepEqual(r1, { imported: ["status"], overwritten: [], skipped: [] });
+    assert.equal(readWatchFile().file.watches.length, 1);
+    assert.equal(readWatchFile().file.watches[0].source, "https://example.com/status");
+
+    // Second import without --overwrite skips existing
+    const r2 = await importWatches(exportedJson, { cwd: dstDir });
+    assert.deepEqual(r2, { imported: [], overwritten: [], skipped: ["status"] });
+
+    // CLI import with --overwrite replaces existing
+    const cliRes = await runWatchCommand(["import", outFile, "--overwrite", "--json"], { cwd: dstDir });
+    assert.deepEqual(JSON.parse(cliRes.out), { imported: [], overwritten: ["status"], skipped: [] });
+  } finally {
+    if (prevHome === undefined) delete process.env.MONAD_HOME;
+    else process.env.MONAD_HOME = prevHome;
+  }
+});
+
+test("uninstallWatchService stops service, removes unit file, reloads daemon, and preserves user/state", () => {
+  const calls = [];
+  const unlinked = [];
+  const res = uninstallWatchService({}, {
+    platform: "linux",
+    getuid: () => 0,
+    exists: (p) => p === "/etc/systemd/system/monad-browser-watch.service",
+    unlink: (p) => unlinked.push(p),
+    exec: (cmd, args) => {
+      calls.push([cmd, ...args]);
+      return { status: 0, stdout: "", stderr: "" };
+    },
+  });
+  assert.equal(res.serviceName, "monad-browser-watch");
+  assert.equal(res.stopped, true);
+  assert.equal(res.removed, true);
+  assert.deepEqual(unlinked, ["/etc/systemd/system/monad-browser-watch.service"]);
+  assert.deepEqual(calls[0], ["systemctl", "disable", "--now", "monad-browser-watch.service"]);
+  assert.deepEqual(calls[1], ["systemctl", "daemon-reload"]);
+  assert.match(formatUninstallServiceResult(res), /preserved/);
+
+  assert.throws(() => uninstallWatchService({}, { platform: "linux", getuid: () => 1000 }), /requires root privileges/i);
+  assert.throws(() => uninstallWatchService({}, { platform: "darwin", getuid: () => 0 }), /only supported on Linux/i);
+});
+
+

@@ -1,6 +1,6 @@
 {
   "name": "monad-browser",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Ultra-fast, turnkey browser CLI & Watch 2.0 engine for AI agents: compact AX snapshots, encrypted auth vault, saved flows, raw CDP. Zero runtime dependencies.",
   "type": "module",
   "main": "./dist/index.js",
@@ -43,6 +43,7 @@
     "bin",
     "scripts/postinstall.mjs",
     "scripts/native-name.mjs",
+    "scripts/install-watch-systemd.sh",
     "README.md",
     "LICENSE",
     "NOTICE"
@@ -53,7 +54,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test test/unit.test.mjs test/diff.test.mjs test/watch.test.mjs test/ui.test.mjs test/locator-recovery.test.mjs && node --test test/e2e.test.mjs test/watch-e2e.test.mjs test/v03.test.mjs test/snapshot-index.test.mjs test/observe.test.mjs test/context-pool.test.mjs test/query.test.mjs test/snapshot-rank.test.mjs test/batch-run.test.mjs test/profiler.test.mjs test/flight-recorder.test.mjs",
+    "test": "npm run build && node --test test/unit.test.mjs test/diff.test.mjs test/watch.test.mjs test/ui.test.mjs test/locator-recovery.test.mjs && node --test test/e2e.test.mjs test/watch-e2e.test.mjs test/v03.test.mjs test/snapshot-index.test.mjs test/observe.test.mjs test/context-pool.test.mjs test/query.test.mjs test/snapshot-rank.test.mjs test/batch-run.test.mjs test/profiler.test.mjs test/flight-recorder.test.mjs test/crawl.test.mjs test/audit.test.mjs test/mock.test.mjs test/assert.test.mjs",
     "bench:gate": "npm run build && node bench/kernel-gate.mjs",
     "test:ui": "npm run build && node --test test/ui.test.mjs",
     "test:shells": "node test/shell-e2e.mjs",

@@ -1,7 +1,7 @@
 // Encrypted Authentication Vault (AES-256-GCM) + human-in-the-loop `auth capture`.
 // Passwords and session tokens stay encrypted at rest (0o600) and never enter LLM context.
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
 import { Browser, sleep, type SavedState } from "./browser.js";
@@ -51,6 +51,13 @@ export type EncryptedBlob = {
   data: string;
 };
 
+export type RotateVaultKeyResult = {
+  rotated: true;
+  vaultEntries: number;
+  watchApiAuthEntries: number;
+  keyPath: string;
+};
+
 export const vaultDir = () => join(stateDir(), "vault");
 export const vaultKeyPath = () => join(stateDir(), ".vault-key");
 
@@ -86,8 +93,7 @@ function getEncryptionKey(): Buffer {
   return key;
 }
 
-export function encryptJson(obj: unknown): EncryptedBlob {
-  const key = getEncryptionKey();
+function encryptJsonWithKey(obj: unknown, key: Buffer): EncryptedBlob {
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", key, iv);
   const plain = Buffer.from(JSON.stringify(obj), "utf8");
@@ -96,13 +102,95 @@ export function encryptJson(obj: unknown): EncryptedBlob {
   return { v: 1, alg: "aes-256-gcm", iv: iv.toString("base64"), tag: tag.toString("base64"), data: enc.toString("base64") };
 }
 
-export function decryptJson<T>(blob: EncryptedBlob): T {
+function decryptJsonWithKey<T>(blob: EncryptedBlob, key: Buffer): T {
   if (!blob || blob.v !== 1 || blob.alg !== "aes-256-gcm") throw new Error("corrupt or unsupported vault entry");
-  const key = getEncryptionKey();
   const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(blob.iv, "base64"));
   decipher.setAuthTag(Buffer.from(blob.tag, "base64"));
   const plain = Buffer.concat([decipher.update(Buffer.from(blob.data, "base64")), decipher.final()]);
   return JSON.parse(plain.toString("utf8")) as T;
+}
+
+export function encryptJson(obj: unknown): EncryptedBlob {
+  return encryptJsonWithKey(obj, getEncryptionKey());
+}
+
+export function decryptJson<T>(blob: EncryptedBlob): T {
+  return decryptJsonWithKey<T>(blob, getEncryptionKey());
+}
+
+/**
+ * Rotate `~/.monad-browser/.vault-key` and atomically re-encrypt all vault profiles
+ * (`vault/*.enc.json`) and cached watch API auth headers (`watch-cache/*.api-auth.enc.json`).
+ */
+export function rotateVaultKey(): RotateVaultKeyResult {
+  const envKey = process.env.MONAD_ENCRYPTION_KEY;
+  if (envKey !== undefined && envKey.trim() !== "") {
+    throw new Error("cannot rotate MONAD_ENCRYPTION_KEY from environment; unset MONAD_ENCRYPTION_KEY to manage .vault-key");
+  }
+  const dir = stateDir();
+  const keyPath = vaultKeyPath();
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") try { chmodSync(dir, 0o700); } catch { /* ignore */ }
+
+  const vDir = vaultDir();
+  const watchCacheDir = join(dir, "watch-cache");
+  const vaultFiles = existsSync(vDir)
+    ? readdirSync(vDir).filter((f) => f.endsWith(".enc.json")).map((f) => join(vDir, f))
+    : [];
+  const watchApiFiles = existsSync(watchCacheDir)
+    ? readdirSync(watchCacheDir).filter((f) => f.endsWith(".api-auth.enc.json")).map((f) => join(watchCacheDir, f))
+    : [];
+  const allTargets = [...vaultFiles, ...watchApiFiles];
+
+  const oldKey = existsSync(keyPath)
+    ? parseKey(readFileSync(keyPath, "utf8"), keyPath)
+    : (allTargets.length > 0 ? (() => { throw new Error(`missing ${keyPath}; cannot decrypt existing encrypted files`); })() : undefined);
+
+  // Decrypt everything first so a corrupt entry aborts cleanly before modifying any file.
+  const decrypted: { path: string; payload: unknown; pretty: boolean }[] = [];
+  for (const p of vaultFiles) {
+    const raw = JSON.parse(readFileSync(p, "utf8")) as EncryptedBlob;
+    decrypted.push({ path: p, payload: decryptJsonWithKey(raw, oldKey!), pretty: true });
+  }
+  for (const p of watchApiFiles) {
+    const raw = JSON.parse(readFileSync(p, "utf8")) as EncryptedBlob;
+    decrypted.push({ path: p, payload: decryptJsonWithKey(raw, oldKey!), pretty: false });
+  }
+
+  const newKey = randomBytes(32);
+  const stamp = `${process.pid}-${Date.now()}`;
+  const staged: { tmp: string; target: string }[] = [];
+  const tmpKey = `${keyPath}.rot-${stamp}`;
+  try {
+    for (const item of decrypted) {
+      const enc = encryptJsonWithKey(item.payload, newKey);
+      const body = item.pretty ? JSON.stringify(enc, null, 2) + "\n" : JSON.stringify(enc) + "\n";
+      const tmp = `${item.path}.rot-${stamp}`;
+      writeFileSync(tmp, body, { mode: 0o600 });
+      if (process.platform !== "win32") try { chmodSync(tmp, 0o600); } catch { /* ignore */ }
+      staged.push({ tmp, target: item.path });
+    }
+    writeFileSync(tmpKey, newKey.toString("hex") + "\n", { mode: 0o600 });
+    if (process.platform !== "win32") try { chmodSync(tmpKey, 0o600); } catch { /* ignore */ }
+
+    renameSync(tmpKey, keyPath);
+    if (process.platform !== "win32") try { chmodSync(keyPath, 0o600); } catch { /* ignore */ }
+    for (const s of staged) {
+      renameSync(s.tmp, s.target);
+      if (process.platform !== "win32") try { chmodSync(s.target, 0o600); } catch { /* ignore */ }
+    }
+  } catch (err) {
+    try { rmSync(tmpKey, { force: true }); } catch { /* ignore */ }
+    for (const s of staged) { try { rmSync(s.tmp, { force: true }); } catch { /* ignore */ } }
+    throw err;
+  }
+
+  return {
+    rotated: true,
+    vaultEntries: vaultFiles.length,
+    watchApiAuthEntries: watchApiFiles.length,
+    keyPath,
+  };
 }
 
 function entryPath(name: string): string {

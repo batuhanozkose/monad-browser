@@ -207,7 +207,12 @@ async function main() {
   }
   if (cmd === "doctor") {
     const { doctor, doctorReport } = await import("./doctor.js");
-    console.log(STDOUT_UI ? renderDoctor(doctorReport(argv.includes("--fix")), STDOUT_UI) : doctor(argv.includes("--fix")));
+    const fix = argv.includes("--fix");
+    if (argv.includes("--json")) {
+      console.log(JSON.stringify(doctorReport(fix), null, 2));
+      return;
+    }
+    console.log(STDOUT_UI ? renderDoctor(doctorReport(fix), STDOUT_UI) : doctor(fix));
     return;
   }
   if (cmd === "skills") {
@@ -260,7 +265,7 @@ async function main() {
         "wait-url", "wait-selector", "timeout", "help",
       ]);
       for (const k of Object.keys(flags)) if (!AUTH_KNOWN.has(k)) throw new Error(`unknown flag: --${k}`);
-      const { captureAuthSession, deleteAuthProfile, getVaultEntry, listAuthProfiles, saveAuthCredentials, toMetadata } = await import("./auth.js");
+      const { captureAuthSession, deleteAuthProfile, getVaultEntry, listAuthProfiles, rotateVaultKey, saveAuthCredentials, toMetadata } = await import("./auth.js");
       const json = !!flags.json;
       if (sub === "list") {
         const list = listAuthProfiles();
@@ -279,6 +284,12 @@ async function main() {
         if (!args[0]) throw new Error("usage: mb auth delete <name>");
         const removed = deleteAuthProfile(args[0]);
         console.log(json ? JSON.stringify({ deleted: removed }) : `ok deleted auth profile ${removed}`);
+        return;
+      }
+      if (sub === "rotate-key") {
+        if (args.length) throw new Error("usage: mb auth rotate-key [--json]");
+        const r = rotateVaultKey();
+        console.log(json ? JSON.stringify(r, null, 2) : `ok rotated vault key -> ${r.keyPath} (re-encrypted ${r.vaultEntries} vault profile(s), ${r.watchApiAuthEntries} watch API auth cache(s))`);
         return;
       }
       if (sub === "save") {
@@ -366,6 +377,53 @@ async function main() {
         process.exitCode = 1;
       }
     }
+    return;
+  }
+
+  if (cmd === "map") {
+    const { runMapCli } = await import("./local-cli.js");
+    const r = await runMapCli(argv.slice(1));
+    if (r.out) process.stdout.write(r.out.endsWith("\n") ? r.out : r.out + "\n");
+    return;
+  }
+
+  if (cmd === "crawl") {
+    const { runCrawlCli } = await import("./local-cli.js");
+    const r = await runCrawlCli(argv.slice(1), {
+      cwd: process.cwd(),
+      streamJsonl: (line) => process.stdout.write(line + "\n"),
+    });
+    if (r.out) process.stdout.write(r.out.endsWith("\n") ? r.out : r.out + "\n");
+    return;
+  }
+
+  if (cmd === "audit") {
+    const { runAuditCli } = await import("./local-cli.js");
+    const r = await runAuditCli(argv.slice(1), {
+      fetchActiveTabReport: async (onlyArg, timeoutMs) => {
+        const daemonArgv = ["audit", "--json"];
+        if (onlyArg) daemonArgv.push("--only", onlyArg);
+        if (timeoutMs !== undefined) daemonArgv.push("--timeout", String(timeoutMs));
+        let res;
+        try { res = await request(session, daemonArgv, 120_000); }
+        catch (e) {
+          if (!notListening(e)) throw e;
+          throw new Error("no active browser session to audit — pass a URL (`mb audit https://example.com`) or open a page first");
+        }
+        if (!res.ok || !res.out) throw new Error(res.error ?? "audit failed");
+        return JSON.parse(res.out);
+      },
+    });
+    if (r.out) process.stdout.write(r.out.endsWith("\n") ? r.out : r.out + "\n");
+    if (r.exitCode !== undefined) process.exitCode = r.exitCode;
+    return;
+  }
+
+  if (cmd === "assert") {
+    const { runAssertCli } = await import("./local-cli.js");
+    const r = await runAssertCli(argv.slice(1), { cwd: process.cwd() });
+    if (r.out) process.stdout.write(r.out.endsWith("\n") ? r.out : r.out + "\n");
+    if (r.exitCode !== undefined) process.exitCode = r.exitCode;
     return;
   }
 

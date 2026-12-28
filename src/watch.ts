@@ -2186,7 +2186,15 @@ export type ForegroundOptions = {
   format?: (o: CheckOutcome) => string;
   formatError?: (o: CheckOutcome) => string;
   formatStatus?: (s: string) => string;
+  isRoot?: () => boolean;
 };
+
+export const ROOT_WATCH_WARNING =
+  "warning: running `mb watch run` as root is discouraged; use a dedicated non-root user (e.g. `monad` via `sudo mb watch install-service`)";
+
+export function isRunningAsRoot(): boolean {
+  return process.getuid?.() === 0;
+}
 
 /** Foreground loop for CI/systemd. Prints only fired events (JSONL with --json). */
 export async function runWatchForeground(opts: ForegroundOptions = {}): Promise<number> {
@@ -2226,6 +2234,7 @@ export async function runWatchForeground(opts: ForegroundOptions = {}): Promise<
     }
   };
   try {
+    if (opts.isRoot ? opts.isRoot() : isRunningAsRoot()) say(ROOT_WATCH_WARNING);
     const { file, warning } = readWatchFile();
     if (warning) say(`warning: ${warning}`);
     const active = file.watches.filter((w) => w.enabled).length;
@@ -2319,4 +2328,189 @@ export function publicWatch(w: Watch) {
 
 export function publicEvent(name: string, event: WatchEvent) {
   return { name, at: iso(event.at), kind: event.kind, summary: event.summary, error: event.error ?? null };
+}
+
+// ---- portable export / import (secret-free) ------------------------------------------------
+
+export type ExportedWatch = {
+  name: string;
+  kind: WatchKind;
+  source: string;
+  repo?: string;
+  extract: Extract;
+  condition: Condition;
+  everySeconds: number;
+  render: boolean;
+  blockResources?: boolean;
+  waitFor?: string;
+  script?: string;
+  auth?: string;
+  stateFile?: string;
+  profile?: string;
+  authCheck?: AuthCheck;
+  autoReauth?: boolean;
+  confirmCount?: number;
+  cooldownSeconds?: number;
+  exec?: string;
+  notify: boolean;
+  notifyUrl?: string;
+  notifyFormat?: NotifyFormat;
+  enabled: boolean;
+};
+
+export type WatchExportBundle = {
+  version: 1;
+  exportedAt: string;
+  omittedSecrets: string[];
+  watches: ExportedWatch[];
+};
+
+export type ImportWatchesResult = {
+  imported: string[];
+  overwritten: string[];
+  skipped: string[];
+};
+
+/**
+ * Export watcher definitions as portable JSON without plaintext headers, vault keys,
+ * cached API auth tokens, or ephemeral runtime state.
+ */
+export function exportWatches(names?: string[]): WatchExportBundle {
+  const { file } = readWatchFile();
+  const filter = names?.length ? new Set(names) : undefined;
+  const selected = filter ? file.watches.filter((w) => filter.has(w.name)) : file.watches;
+  if (filter) {
+    for (const name of filter) {
+      if (!selected.some((w) => w.name === name)) throw new Error(`no watcher named ${name}`);
+    }
+  }
+  const omitted = new Set<string>();
+  const watches: ExportedWatch[] = selected.map((w) => {
+    if (w.headers && Object.keys(w.headers).length) omitted.add(`${w.name}:headers`);
+    const item: ExportedWatch = {
+      name: w.name,
+      kind: w.kind,
+      source: w.source,
+      extract: w.extract,
+      condition: w.condition,
+      everySeconds: w.everySeconds,
+      render: w.render,
+      notify: w.notify,
+      enabled: w.enabled,
+    };
+    if (w.repo !== undefined) item.repo = w.repo;
+    if (w.blockResources !== undefined) item.blockResources = w.blockResources;
+    if (w.waitFor !== undefined) item.waitFor = w.waitFor;
+    if (w.script !== undefined) item.script = w.script;
+    if (w.auth !== undefined) item.auth = w.auth;
+    if (w.stateFile !== undefined) item.stateFile = w.stateFile;
+    if (w.profile !== undefined) item.profile = w.profile;
+    if (w.authCheck !== undefined) item.authCheck = w.authCheck;
+    if (w.autoReauth !== undefined) item.autoReauth = w.autoReauth;
+    if (w.confirmCount !== undefined) item.confirmCount = w.confirmCount;
+    if (w.cooldownSeconds !== undefined) item.cooldownSeconds = w.cooldownSeconds;
+    if (w.exec !== undefined) item.exec = w.exec;
+    if (w.notifyUrl !== undefined) item.notifyUrl = w.notifyUrl;
+    if (w.notifyFormat !== undefined) item.notifyFormat = w.notifyFormat;
+    return item;
+  });
+  return {
+    version: 1,
+    exportedAt: iso(Date.now()),
+    omittedSecrets: [...omitted],
+    watches,
+  };
+}
+
+function validateImportedWatch(raw: unknown, idx: number): ExportedWatch {
+  if (!raw || typeof raw !== "object") throw new Error(`invalid watch entry at index ${idx}`);
+  const w = raw as Record<string, unknown>;
+  if (typeof w.name !== "string" || !w.name.trim()) throw new Error(`watch at index ${idx} is missing a valid name`);
+  if (w.kind !== "page" && w.kind !== "rss" && w.kind !== "release") {
+    throw new Error(`watch "${w.name}" has invalid kind: ${String(w.kind)}`);
+  }
+  if (typeof w.source !== "string" || !w.source.trim()) throw new Error(`watch "${w.name}" is missing source`);
+  if (!w.extract || typeof w.extract !== "object" || typeof (w.extract as Record<string, unknown>).mode !== "string") {
+    throw new Error(`watch "${w.name}" is missing valid extract spec`);
+  }
+  if (!w.condition || typeof w.condition !== "object" || typeof (w.condition as Record<string, unknown>).op !== "string") {
+    throw new Error(`watch "${w.name}" is missing valid condition`);
+  }
+  if (typeof w.everySeconds !== "number" || !Number.isFinite(w.everySeconds) || w.everySeconds <= 0) {
+    throw new Error(`watch "${w.name}" has invalid everySeconds`);
+  }
+  return w as unknown as ExportedWatch;
+}
+
+/** Import watcher definitions from an exported bundle into `watches.json`. */
+export async function importWatches(
+  bundle: unknown,
+  opts: { overwrite?: boolean; cwd?: string } = {},
+): Promise<ImportWatchesResult> {
+  if (!bundle || typeof bundle !== "object") throw new Error("invalid watch export bundle (expected JSON object)");
+  const b = bundle as Record<string, unknown>;
+  if (b.version !== 1 || !Array.isArray(b.watches)) {
+    throw new Error("unsupported watch export bundle (expected { version: 1, watches: [...] })");
+  }
+  const parsed = b.watches.map((entry, idx) => validateImportedWatch(entry, idx));
+  const now = Date.now();
+  const cwd = opts.cwd ?? process.cwd();
+  const imported: string[] = [];
+  const overwritten: string[] = [];
+  const skipped: string[] = [];
+
+  await mutateWatchFile((file) => {
+    for (const item of parsed) {
+      const existingIdx = file.watches.findIndex((x) => x.name === item.name);
+      if (existingIdx >= 0 && !opts.overwrite) {
+        skipped.push(item.name);
+        continue;
+      }
+      const nextWatch: Watch = {
+        id: randomUUID(),
+        name: item.name,
+        kind: item.kind,
+        source: item.source,
+        ...(item.repo !== undefined ? { repo: item.repo } : {}),
+        extract: item.extract,
+        condition: item.condition,
+        everySeconds: item.everySeconds,
+        render: !!item.render,
+        ...(item.blockResources !== undefined ? { blockResources: item.blockResources } : {}),
+        ...(item.waitFor !== undefined ? { waitFor: item.waitFor } : {}),
+        ...(item.script !== undefined ? { script: item.script } : {}),
+        ...(item.auth !== undefined ? { auth: item.auth } : {}),
+        ...(item.stateFile !== undefined ? { stateFile: item.stateFile } : {}),
+        ...(item.profile !== undefined ? { profile: item.profile } : {}),
+        ...(item.authCheck !== undefined ? { authCheck: item.authCheck } : {}),
+        ...(item.autoReauth !== undefined ? { autoReauth: item.autoReauth } : {}),
+        ...(item.confirmCount !== undefined ? { confirmCount: item.confirmCount } : {}),
+        ...(item.cooldownSeconds !== undefined ? { cooldownSeconds: item.cooldownSeconds } : {}),
+        ...(item.exec !== undefined ? { exec: item.exec } : {}),
+        notify: !!item.notify,
+        ...(item.notifyUrl !== undefined ? { notifyUrl: item.notifyUrl } : {}),
+        ...(item.notifyFormat !== undefined ? { notifyFormat: item.notifyFormat } : {}),
+        cwd,
+        enabled: item.enabled !== false,
+        createdAt: now,
+        updatedAt: now,
+        nextCheckAt: now,
+        configVersion: 1,
+        lastValue: "",
+        lastHash: "",
+        consecutiveErrors: 0,
+        totalFires: 0,
+        events: [],
+      };
+      if (existingIdx >= 0) {
+        file.watches[existingIdx] = nextWatch;
+        overwritten.push(item.name);
+      } else {
+        file.watches.push(nextWatch);
+        imported.push(item.name);
+      }
+    }
+  });
+
+  return { imported, overwritten, skipped };
 }

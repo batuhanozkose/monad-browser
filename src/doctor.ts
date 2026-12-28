@@ -4,7 +4,7 @@
 // `doctor()` is the plain, machine-readable contract (and what tests/CI assert).
 // `doctorReport()` is the same checks as data, used only by the TTY renderer.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { findChrome } from "./chrome.js";
 import { stateDir } from "./paths.js";
@@ -22,11 +22,19 @@ export type DoctorReport = {
   summary: { pass: number; info: number; fail: number };
 };
 
+export type DoctorDeps = {
+  platform?: NodeJS.Platform;
+  getuid?: () => number | undefined;
+  stateDir?: string;
+};
+
 const ok = (s: string) => `pass  ${s}`;
 const info = (s: string) => `info  ${s}`;
 const fail = (s: string) => `fail  ${s}`;
 
-function collect(fix: boolean): { lines: string[]; report: DoctorReport } {
+function collect(fix: boolean, deps: DoctorDeps = {}): { lines: string[]; report: DoctorReport } {
+  const platform = deps.platform ?? process.platform;
+  const getuid = deps.getuid ?? (() => process.getuid?.());
   const lines: string[] = ["monad-browser doctor", ""];
   const checks: DoctorCheck[] = [];
   const major = Number(process.versions.node.split(".")[0]);
@@ -45,7 +53,7 @@ function collect(fix: boolean): { lines: string[]; report: DoctorReport } {
   } else {
     lines.push(ok(`Chrome/Chromium ${chrome}`));
     let version = "";
-    if (process.platform === "win32") {
+    if (platform === "win32") {
       // chrome.exe is a GUI binary: --version can open a window. Read the versioned application
       // subdirectory instead of launching it.
       try {
@@ -63,9 +71,19 @@ function collect(fix: boolean): { lines: string[]; report: DoctorReport } {
     checks.push({ status: "pass", label: "Chrome", value: version || "found", detail: chrome });
   }
 
-  const dir = stateDir();
+  if (platform !== "win32" && getuid() === 0) {
+    lines.push(info("running as root is discouraged for watch daemons (run `sudo mb watch install-service` to isolate under `monad`)"));
+    checks.push({
+      status: "info",
+      label: "user",
+      value: "root (discouraged for watch daemons)",
+      detail: "run `sudo mb watch install-service` to isolate under `monad`",
+    });
+  }
+
+  const dir = deps.stateDir ?? stateDir();
   if (!existsSync(dir)) {
-    if (fix) { try { mkdirSync(dir, { recursive: true }); } catch { /* ignore */ } }
+    if (fix) { try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch { /* ignore */ } }
     lines.push(info(`state directory does not exist yet: ${dir}`));
     checks.push({ status: "info", label: "state directory", value: "not created yet", detail: dir });
   } else {
@@ -101,13 +119,47 @@ function collect(fix: boolean): { lines: string[]; report: DoctorReport } {
     }
   }
 
-  if (process.platform !== "win32") {
+  if (platform !== "win32") {
     try {
       const st = statSync(dir);
-      const mode = (st.mode & 0o777).toString(8);
-      lines.push(ok(`state directory permissions ${mode}`));
-      checks.push({ status: "pass", label: "permissions", value: mode });
+      const rawMode = st.mode & 0o777;
+      const mode = rawMode.toString(8);
+      if ((rawMode & 0o077) !== 0) {
+        if (fix) {
+          chmodSync(dir, 0o700);
+          lines.push(ok(`state directory permissions 700 (tightened from ${mode})`));
+          checks.push({ status: "pass", label: "permissions", value: `700 (tightened from ${mode})` });
+        } else {
+          lines.push(fail(`state directory permissions ${mode} (too permissive; run doctor --fix to set 700)`));
+          checks.push({ status: "fail", label: "permissions", value: mode, detail: "too permissive; run doctor --fix to set 700" });
+        }
+      } else {
+        lines.push(ok(`state directory permissions ${mode}`));
+        checks.push({ status: "pass", label: "permissions", value: mode });
+      }
     } catch { /* missing is already reported */ }
+
+    const keyPath = join(dir, ".vault-key");
+    if (existsSync(keyPath)) {
+      try {
+        const kst = statSync(keyPath);
+        const rawMode = kst.mode & 0o777;
+        const mode = rawMode.toString(8);
+        if ((rawMode & 0o077) !== 0) {
+          if (fix) {
+            chmodSync(keyPath, 0o600);
+            lines.push(ok(`vault key permissions 600 (tightened from ${mode})`));
+            checks.push({ status: "pass", label: "vault key permissions", value: `600 (tightened from ${mode})` });
+          } else {
+            lines.push(fail(`vault key permissions ${mode} (too permissive; run doctor --fix to set 600)`));
+            checks.push({ status: "fail", label: "vault key permissions", value: mode, detail: "too permissive; run doctor --fix to set 600" });
+          }
+        } else {
+          lines.push(ok(`vault key permissions ${mode}`));
+          checks.push({ status: "pass", label: "vault key permissions", value: mode });
+        }
+      } catch { /* ignore */ }
+    }
   }
 
   const cfg = join(process.cwd(), "monad-browser.json");
@@ -137,11 +189,11 @@ function collect(fix: boolean): { lines: string[]; report: DoctorReport } {
 }
 
 /** Plain contract: byte-for-byte the format CI and scripts have always seen. */
-export function doctor(fix = false): string {
-  return collect(fix).lines.join("\n");
+export function doctor(fix = false, deps?: DoctorDeps): string {
+  return collect(fix, deps).lines.join("\n");
 }
 
-/** Structured form for the TTY renderer. */
-export function doctorReport(fix = false): DoctorReport {
-  return collect(fix).report;
+/** Structured form for the TTY renderer and `--json`. */
+export function doctorReport(fix = false, deps?: DoctorDeps): DoctorReport {
+  return collect(fix, deps).report;
 }
